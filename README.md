@@ -4,37 +4,61 @@ A closed-loop supervisory controller for building HVAC, where an open-source LLM
 state out of a running EnergyPlus simulation over MCP, reasons about comfort and energy, and
 writes thermostat setpoints back into the same simulation while it is still running.
 
-Submitted for the Honeywell Physical AI hackathon. The work is staged in phases, and this
-document describes what exists today, what has been measured, and what is left to build.
+Submitted for the Honeywell Physical AI hackathon.
 
-- Scope and tier decisions: [`docs/requirements.md`](docs/requirements.md)
-- System shape and schema: [`spec.md`](spec.md)
-- Phase plan with exit criteria: [`docs/implementation-plan.md`](docs/implementation-plan.md)
-- Measured results and design rationale: [`docs/architecture.md`](docs/architecture.md)
+**Documentation**
+
+| | |
+|---|---|
+| **Usable guide** — install, CLI, config, troubleshooting | [`docs/guide/`](docs/guide/README.md) |
+| Results and methodology | [`docs/guide/07-results.md`](docs/guide/07-results.md) |
+| How the loop works | [`docs/guide/04-architecture.md`](docs/guide/04-architecture.md) |
+| System specification and schema | [`spec.md`](spec.md) |
+| Scope and tier decisions | [`docs/project/requirements.md`](docs/project/requirements.md) |
+| Phase plan, hardening log, demo script | [`docs/project/`](docs/project/) |
+| Everything, indexed | [`docs/`](docs/README.md) |
+
+---
+
+## Result
+
+Seven simulated days, Chicago July, five-zone office. Baseline and AI run share the same IDF,
+the same weather and the same schedules. The only difference is that the AI run writes
+setpoints.
+
+| | Baseline | AI | Change |
+|---|---|---|---|
+| Total building electricity | 920.23 kWh | 889.46 kWh | **-3.34%** |
+| HVAC electricity | 233.85 kWh | 203.08 kWh | **-13.16%** |
+| Peak demand | 18.333 kW | 17.423 kW | **-4.96%** |
+| Comfort violations (occupied) | 0 | 2 | +0.01 degree-hours |
+
+85 decisions, zero agent failures, no degradation, zero setpoint reversals, zero write-time
+clamps. Model: `openai/gpt-oss-120b` via Groq, 2-hour supervisory cadence.
+
+```powershell
+python main.py metrics runs/ai_7day --against runs/baseline
+```
+
+Both traces are committed. The two comfort violations are a 0.02 C dip below the floor for two
+timesteps: real, reported, and not rounded away. Against the best hand-written rule measured
+beforehand (+3.24% / +12.74%), this is **competitive with a tuned rule rather than a decisive
+win over one**, and [`docs/guide/07-results.md`](docs/guide/07-results.md) says so in full.
 
 ---
 
 ## Status
-
-Phases 0 through 2 are built, tested, and committed. The simulation bridge, the baseline
-methodology, the MCP tool surface, the safety validator, and the audit trail all work end to
-end across a full seven-day run. The loop has been driven through MCP by a scripted controller
-with no LLM attached, which was deliberate: debugging protocol plumbing and model
-nondeterminism at the same time is expensive.
 
 | Phase | Scope | State |
 |---|---|---|
 | 0 | Live EMS loop, one sensor to one hardcoded setpoint, multi-day run, timed | Done |
 | 1 | Baseline mode, five-zone logging, metrics harness | Done |
 | 2 | MCP server, FR-2 safety clamp, FR-3 SQLite audit trail | Done |
-| 3 | LLM agent, prompt, degradation path, first AI run | Next |
-| 4 | Carbon and peak signals, fault watchdog, EnergyPlus self-correction | Planned |
-| 5 | Streamlit savings dashboard | Planned |
-| 6 | Multi-agent debate, pre-conditioning (conditional on latency) | Conditional |
-| 7 | Architecture document, demo video, slide deck, submission packaging | Planned |
-
-The Phase 3 commit will be the first state that is submittable on its own. Everything after
-that improves the score rather than enabling it.
+| 3 | LLM agent, provider layer, prompt, degradation path, 7-day AI run | Done |
+| 5 | Savings dashboard (one self-contained HTML file, not Streamlit) | Done |
+| 4 | Carbon and peak signals, fault watchdog, EnergyPlus self-correction | Not built |
+| 6 | Multi-agent debate, pre-conditioning | Out of scope |
+| 7 | Demo video, submission packaging | In progress |
 
 ---
 
@@ -152,12 +176,18 @@ next section. Nothing here is projected.
 | MCP overhead per tool call | about 30 ms |
 | 845 MCP calls across a full run | 25.2 s |
 
-The simulation is close to free, so the entire per-timestep budget is LLM latency. At an
-assumed 1.5 s round trip, calling the model on every timestep would add roughly seventeen
-minutes of wall clock and 672 opportunities to fail. Hourly cadence brings that to 169 calls
-and about four minutes, which is why `LLM_CADENCE_MINUTES` defaults to 60. A deterministic
-controller applies the last decision on the timesteps in between, which is also how real
-supervisory control works.
+The simulation is close to free, so the entire per-timestep budget is LLM latency. Calling the
+model on every timestep would mean 672 calls and 672 opportunities to fail. A supervisory
+cadence brings that to 85, with a deterministic controller applying the last decision on the
+timesteps in between, which is also how real supervisory control works.
+
+Measured model latency, net of deliberate rate-limit waiting: `gpt-oss-120b` about 1.4 s,
+`llama-3.3-70b` about 1.0 s, `gemini-flash-latest` about 19.9 s.
+
+**Cadence is set by token quota, not by preference.** A decision costs about 1770 tokens, so a
+169-decision hourly run costs roughly 299K tokens. No free tier covers that with a capable
+model, which is why the published run uses a 2-hour cadence. The arithmetic is in
+[`docs/guide/03-configuration.md`](docs/guide/03-configuration.md#token-budget-and-cadence).
 
 ### Baseline
 
@@ -209,11 +239,13 @@ clamp began revalidating the setpoint pair on every timestep rather than only at
 those violations went to zero for every policy tested, including the deliberately bad one.
 
 That is worth stating plainly rather than claiming as a controller result. Comfort compliance
-here is a property of the safety layer, not of whichever policy is driving. It also raises the
-bar for Phase 3: the LLM cannot justify itself on comfort, because a lookup table protected by
-the same clamp already achieves zero violations. It has to earn its place on energy, and on
-reacting to inputs a fixed schedule has no access to, which is what the Phase 4 carbon, peak
-demand, and fault signals are for.
+here is a property of the safety layer, not of whichever policy is driving. It also set the bar
+the LLM had to clear: it could not justify itself on comfort, because a lookup table protected
+by the same clamp already achieved zero violations. It had to earn its place on energy.
+
+It did, narrowly: +3.34% against the best fixed rule's +3.24%, plus a peak reduction no fixed
+rule achieved. It also incurred two marginal comfort violations that the fixed rules did not,
+which is the first honest qualification on the result.
 
 ---
 
@@ -221,14 +253,14 @@ demand, and fault signals are for.
 
 | ID | Requirement | State | Where |
 |---|---|---|---|
-| FR-1 | Core supervisor loop, `get_state` then `set_setpoint` per timestep | Partial. Loop, tools, and cadence built; LLM not yet attached | `ecoloop/runner.py`, `ecoloop/mcp_server.py` |
-| FR-2 | Deterministic validator, clamp before any write, degrade safely on failure | Built. `safe_default()` exists; timeout and consecutive-failure handling lands in Phase 3 | `ecoloop/safety.py` |
+| FR-1 | Core supervisor loop, `get_state` then `set_setpoint` per timestep | **Built.** 85 LLM decisions over a full 7-day run, zero failures | `ecoloop/runner.py`, `ecoloop/agent.py`, `ecoloop/mcp_server.py` |
+| FR-2 | Deterministic validator, clamp before any write, degrade safely on failure | **Built.** Two clamps (decision time and write time), hard timeout, safe default on failure, three-strikes degradation. 15 checks in `tests/test_degradation.py` | `ecoloop/safety.py`, `ecoloop/agent.py` |
 | FR-3 | Audit trail with a required natural-language reason | Built | `ecoloop/db.py` |
-| FR-4 | Carbon intensity and peak demand in the state payload | Not built | Phase 4 |
-| FR-5 | Fault watchdog, per-zone fallback, exclusion from the savings claim | Table created, logic not built. `metrics.compare` already carries `zones_excluded_from_ai_claim` | Phase 4 |
-| FR-6 | EnergyPlus error parsing and narrow IDF self-correction | Table created, tool not built | Phase 4 |
-| FR-7 | Multi-agent debate, rate-limited | Not built, gated on measured LLM latency | Phase 6 |
-| FR-8 | Occupancy and weather pre-conditioning | Not built | Phase 6 |
+| FR-4 | Carbon intensity and peak demand in the state payload | Not built | — |
+| FR-5 | Fault watchdog, per-zone fallback, exclusion from the savings claim | Not built. Table created; `metrics.compare` already carries `zones_excluded_from_ai_claim` | — |
+| FR-6 | EnergyPlus error parsing and narrow IDF self-correction | Not built. Table created | — |
+| FR-7 | Multi-agent debate, rate-limited | Not built. Out of scope | — |
+| FR-8 | Occupancy and weather pre-conditioning | Not built. Out of scope | — |
 
 Baseline methodology from section 5 of the requirements is locked in and enforced by test rather
 than by convention.
@@ -237,11 +269,11 @@ than by convention.
 
 | Deliverable | State |
 |---|---|
-| Unified Python codebase, E+ wrapper, agent orchestration, communication bus | Built through Phase 2; agent orchestration lands in Phase 3 |
-| Base IDF plus runtime-modified versions | Base IDF in `models/base.idf`. Runtime-modified variants are produced by FR-6 in Phase 4 |
-| Quantitative savings dashboard | Metrics layer done and verified. Streamlit front end is Phase 5 |
-| System architecture document | `docs/architecture.md`, written per phase as results land |
-| Demo video, maximum three minutes | Phase 7, scripted in the implementation plan |
+| Unified Python codebase, E+ wrapper, agent orchestration, communication bus | **Done.** `ecoloop/`, five test suites, all green |
+| Base IDF plus runtime-modified versions | **Partial.** `models/base.idf` ships. Eco-Loop actuates setpoints live rather than emitting modified IDFs, so "modified versions" is not satisfied as literally worded. Closing it needs FR-6 or an effective per-run IDF export. |
+| Quantitative savings dashboard | **Done.** `runs/ai_7day/dashboard.html`, committed, opens from disk, no server |
+| System architecture document | **Done.** [`docs/guide/04-architecture.md`](docs/guide/04-architecture.md) covers tool-calling architecture, prompt engineering, latency management and log handling; `docs/project/phase-record.md` holds the per-phase measured record |
+| Demo video, maximum three minutes | **In progress.** Script and commands in [`docs/project/demo-script.md`](docs/project/demo-script.md); `main.py replay` renders the loop without needing provider quota |
 
 ---
 
@@ -309,6 +341,9 @@ schema instead of by hoping the prompt is obeyed.
 
 ## Running it
 
+Short version below. The full guide, including troubleshooting, is
+[`docs/guide/01-getting-started.md`](docs/guide/01-getting-started.md).
+
 ### Prerequisites
 
 EnergyPlus 26.1.0 or later, which ships `pyenergyplus` inside the install directory. It is not
@@ -342,6 +377,41 @@ variables are reported per timestep.
 The run takes under a second and writes `runs/baseline/trace.csv`, a run report, the full
 EnergyPlus output set, and 3360 rows into `ecoloop.db`.
 
+### An LLM-driven run
+
+Set a provider in `.env`. Any OpenAI-compatible endpoint works through `LLM_PROVIDER=openai`:
+
+```ini
+LLM_PROVIDER=openai
+LLM_MODEL=llama-3.3-70b-versatile
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=gsk_...
+LLM_MIN_INTERVAL_S=9
+```
+
+```bash
+python main.py run --mode ai --cadence 120 --out runs/ai_7day
+python main.py metrics runs/ai_7day --against runs/baseline
+python main.py dashboard runs/ai_7day --against runs/baseline
+```
+
+Budget about 20 minutes. **Choose the cadence from your provider's token quota, not by
+preference.** A decision costs about 1770 tokens, so an hourly 7-day run needs roughly 299K,
+which no free tier covers with a capable model. The table is in
+[`docs/guide/03-configuration.md`](docs/guide/03-configuration.md#token-budget-and-cadence). Getting this
+wrong causes the run to exhaust its quota partway and degrade to rule-based control.
+
+### Seeing the loop without spending quota
+
+```bash
+python main.py replay 14 --baseline-run-id 7 --speed 2 --limit 6
+python main.py actions 14 --limit 8
+```
+
+`replay` re-renders a finished run's decision loop from the audit trail: the payload the model
+received, the tool calls it returned with their reasons, and each actuator write. No API calls.
+`ECOLOOP_VERBOSE=1` prints the same detail during a live run.
+
 ### Smoke-testing the write path
 
 ```bash
@@ -359,10 +429,14 @@ the band.
 No test framework. Each file runs standalone and asserts.
 
 ```bash
-.venv/Scripts/python tests/test_safety.py        # FR-2 clamp, no EnergyPlus needed
-.venv/Scripts/python tests/test_runner.py        # sim clock, baseline, energy reconciliation
-.venv/Scripts/python tests/test_mcp_roundtrip.py # full 7-day run driven through MCP
+.venv/Scripts/python tests/test_safety.py           # FR-2 clamp, no deps
+.venv/Scripts/python tests/test_config_and_audit.py # config is single-sourced, no deps
+.venv/Scripts/python tests/test_degradation.py      # 15 failure-path checks, no LLM needed
+.venv/Scripts/python tests/test_runner.py           # sim clock, baseline, energy reconciliation
+.venv/Scripts/python tests/test_mcp_roundtrip.py    # full 7-day run driven through MCP
 ```
+
+None require an API key. The first three need neither EnergyPlus nor a network.
 
 Expected output:
 
@@ -441,7 +515,7 @@ lower cooling bound would let the guard push heating below the band it exists to
 ## Engineering notes
 
 These are the problems that cost real time, recorded so the next person does not pay for them
-twice. Fuller versions are in [`docs/architecture.md`](docs/architecture.md).
+twice. Fuller versions are in [`docs/project/phase-record.md`](docs/project/phase-record.md).
 
 ### A one-sided setpoint proposal terminated the simulation
 
@@ -503,64 +577,57 @@ before Phase 2 needed it rather than discovered during it.
 
 ```
 ecoloop/
-  runner.py        EnergyPlus process, callbacks, control modes, cadence
-  state.py         shared snapshot and pending setpoints, one RLock
-  safety.py        FR-2 validator, pure functions
-  db.py            SQLite schema and inserts
+  runner.py        EnergyPlus callbacks, handle resolution, control modes, write path
+  agent.py         provider layer, prompt construction, degradation path
   mcp_server.py    FastMCP tools: get_state, set_setpoint
   mcp_client.py    synchronous MCP client usable from inside the callback
+  safety.py        FR-2 validator, pure functions
+  state.py         shared snapshot and pending setpoints, one RLock
+  db.py            SQLite schema, migrations, inserts
   metrics.py       kWh, comfort, peak, baseline comparison
-tests/             three standalone suites, no framework
+  config.py        every tunable, read once
+  dashboard.py     self-contained HTML savings report
+  replay.py        re-render a finished run's loop from the audit trail
+tests/             five standalone suites, no framework
 models/            base.idf, weather.epw
-runs/              per-run EnergyPlus output, gitignored
-docs/              requirements, plan, architecture
+docs/
+  guide/           how to use it: install, CLI, config, architecture, safety, troubleshooting
+  project/         how it got here: problem statement, requirements, phase record, demo script
+runs/              per-run output; ai_7day and baseline are committed as evidence
 main.py            CLI entry point
 ecoloop.db         audit trail
 ```
 
 ---
 
-## Proposed submission
+## What is left
 
-The remaining work is scoped so that the submission is complete even if the optional tiers are
-cut. Documentation and the video are treated as budgeted work rather than leftover time, because
-they carry 10% of the score directly and gate how the other 90% is perceived.
+**Demo video.** Script, narration and exact commands are in
+[`docs/project/demo-script.md`](docs/project/demo-script.md). `main.py replay` re-renders a finished run's
+decision loop from the audit trail, so the loop can be filmed without provider quota or an
+18-minute wait.
 
-Phase 3 attaches the LLM. A provider abstraction of two functions covers Groq or Together
-through the OpenAI-compatible SDK and Ollama through its own endpoint. Tool schemas come from
-the MCP server's own `list_tools()` rather than being written a second time. The system prompt
-states the comfort band and setpoint envelope as instructions, tells the model that a clamp
-means it proposed badly, and requires a one-line reason on every call. Failure handling wraps
-the call once: a hard timeout, then fall back to the last valid setpoint, tag the action as a
-fallback, and continue. After three consecutive failures the run degrades to rule-based control
-for the remainder and says so in the log. A completed degraded run scores better than a crashed
-clever one.
+**Deliverable 2, "modified versions generated during runtime evaluation."** Eco-Loop actuates
+setpoints live rather than emitting modified IDFs, so this is not satisfied as literally
+worded. Two ways to close it: build FR-6, where the model reads extracted EnergyPlus error text
+and proposes a field-level IDF fix, or export the effective per-run IDF, which is far cheaper
+and arguably satisfies the wording.
 
-Phase 4 closes the two gaps the requirements flagged. Carbon intensity and a peak demand
-threshold enter the `get_state` payload, with a mocked day and night curve as the default so the
-demo never depends on venue internet. The watchdog tracks a rolling two-hour window per zone and
-flags a zone whose temperature does not respond to a setpoint move, then drops that zone to
-rule-based control and excludes it from the savings claim. `metrics.compare` already carries the
-exclusion field for exactly this. The self-correction tool parses the `.err` file, returns only
-the last twenty severe entries, and lets the model propose a field-level fix that a Python
-applier will accept only if it changes a value on an existing object. A deliberately broken IDF
-is kept in the repository so the broken to fixed to running cycle can be demonstrated in about
-twenty-five seconds of video.
+**FR-4, carbon and peak signals.** Carbon intensity and a peak-demand threshold enter the
+`get_state` payload, with a mocked day and night curve as the default so a demo never depends
+on venue internet. Without this, load shifting is judged on energy alone.
 
-Phase 5 is the dashboard. One Streamlit page reading `ecoloop.db`, with the percentage reduction
-as the headline, facility power overlaid for both runs, zone temperature against a shaded comfort
-band, and the audit table with a wide reason column. That table is the explainability
-deliverable, and it is also the most convincing thing a judge can be shown.
+**FR-5, sensor watchdog.** Track a rolling window per zone, flag a zone whose temperature does
+not respond to a setpoint move, drop it to rule-based control, and exclude it from the savings
+claim. `metrics.compare` already carries `zones_excluded_from_ai_claim` for exactly this, and
+the `anomalies` table and `watchdog_fallback` action source are reserved.
 
-Phase 6 is conditional and gated on the measured single-call latency from Phase 3. If one call
-exceeds about three seconds, the multi-agent debate is dropped rather than half-built, and the
-architecture document states why. A reasoned omission reads better than a feature that stalls
-during a demo.
+**The experiment that would actually justify the approach.** One week of Chicago July does not
+show that a language model generalises better than a tuned rule, because on that week it barely
+beats one. Multiple climates and seasons, with the same fixed rule as the control, is the
+experiment that would.
 
-Phase 7 packages everything. The architecture document already covers the four topics the
-problem statement names, and grows a future-work section covering reflective memory, LLM
-lookahead, and multi-instance coordination, which were scoped out on purpose rather than
-attempted and abandoned.
+---
 
 ### Known limitations
 
@@ -577,3 +644,16 @@ present it.
 
 Results are from one weather week in July. A shoulder-season week would exercise heating and
 cooling together and would be the first thing to add with spare time.
+
+The margin over a tuned fixed rule is thin: 0.10 percentage points at the meter, 0.42 on HVAC,
+plus a peak reduction the fixed rule did not achieve. One week of one climate does not
+demonstrate the thing that would justify a language model over a rule, which is generalising to
+conditions nobody wrote a rule for. Multiple climates and seasons is the obvious next
+experiment.
+
+Hourly supervisory cadence is not reachable on a free provider tier with a capable model. The
+published run uses a 2-hour cadence for quota reasons, not control reasons.
+
+FR-4 (carbon and peak signals), FR-5 (sensor watchdog) and FR-6 (EnergyPlus self-correction)
+are not built. The `anomalies` and `eplus_errors` tables and the `watchdog_fallback` action
+source are reserved for them.

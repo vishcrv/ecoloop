@@ -54,7 +54,7 @@ ecoloop.db
 
 ---
 
-## Phase 0 — Environment + Tier-0 live loop proof  ·  ✅ **DONE** (measured: `docs/architecture.md`)
+## Phase 0 — Environment + Tier-0 live loop proof  ·  ✅ **DONE** (measured: `phase-record.md`)
 
 > Landed in ~1h, not 4–6. All exit checks pass. Headline: **a 7-day run costs 0.83 s wall clock
 > and 0.0016 ms median per callback** — the simulation is free, so LLM latency is the entire
@@ -120,7 +120,7 @@ non-zero `Electricity:Facility` column.
 - Record: median callback time, total wall-clock for 7 sim days.
 
 ### 0.4 Set the latency budget (`requirements.md` §9)
-From 0.3's numbers, write down in `docs/architecture.md`:
+From 0.3's numbers, write down in `phase-record.md`:
 - `T_cb` = median empty-callback cost.
 - `N_timesteps` = 672.
 - Budget: **LLM cadence such that total added stall ≤ ~5 min for a 7-day run.** With a ~1.5–2s
@@ -361,7 +361,7 @@ Either can be cut at any point without touching Phases 0–5.
 Start this at **T-6h regardless of build state.** A 70%-built system with all five deliverables
 outscores a 100%-built system with three.
 
-### 7.1 `docs/architecture.md` (deliverable #4 — must cover exactly four things)
+### 7.1 `phase-record.md` (deliverable #4 — must cover exactly four things)
 1. **Tool-calling architecture** — diagram: E+ callback ↔ state singleton ↔ FastMCP ↔ LLM.
    Explain why the tool stages and the callback writes.
 2. **Prompt strategy** — the system prompt verbatim, bounds-as-instructions, the payload

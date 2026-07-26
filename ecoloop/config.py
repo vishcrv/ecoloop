@@ -50,7 +50,7 @@ SAFE_HEAT_C = _f("SAFE_HEAT_C", 22.2)
 
 # --- Supervisory cadence --------------------------------------------------------------------
 # Set from the Phase 0 timing run: the simulation is effectively free, so LLM latency is the
-# entire per-timestep budget. See docs/architecture.md.
+# entire per-timestep budget. See docs/project/phase-record.md.
 CADENCE_MINUTES = int(os.environ.get("LLM_CADENCE_MINUTES", 60))
 
 # ECOLOOP_VERBOSE=1 prints the payload EnergyPlus hands the model, the tool calls that come

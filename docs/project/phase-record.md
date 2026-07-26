@@ -1,7 +1,7 @@
 # Eco-Loop — System Architecture
 
 > Living document. Phase 0 is measured and real; later sections land as their phases do.
-> See `docs/implementation-plan.md` for the phase plan.
+> See `implementation-plan.md` for the phase plan.
 
 ---
 
@@ -321,7 +321,7 @@ untouched.
 
 The problem statement mandates an open-source LLM. Gemini is proprietary. The build ran on Gemini
 first at the user's explicit direction, and then moved to Groq serving Llama 3.3 70B and
-`openai/gpt-oss-120b`, which is what `docs/requirements.md` line 129 specified in the first place.
+`openai/gpt-oss-120b`, which is what `requirements.md` line 129 specified in the first place.
 The provider layer exists so this stayed a two-line change in `.env`.
 
 ### What the first live run got wrong

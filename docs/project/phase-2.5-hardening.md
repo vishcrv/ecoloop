@@ -151,7 +151,7 @@ Regression test in tests/test_runner.py:
   statement that baseline is untouched, and it is the foundation of the savings claim.
 
 After fixing, re-run the baseline, the hardcoded mode, and the fixed-policy ceiling probe, and
-update the tables in README.md and docs/architecture.md with the corrected numbers.
+update the tables in README.md and phase-record.md with the corrected numbers.
 ```
 
 ---
@@ -554,7 +554,7 @@ flips the run to rule-based for the remainder.
 ## Suggested order
 
 Fix P0-1 first and alone. It changes measured energy, so every number in `README.md` and
-`docs/architecture.md` needs regenerating afterwards, and doing that once is better than twice.
+`phase-record.md` needs regenerating afterwards, and doing that once is better than twice.
 P0-2 and P0-4 are small and independent. P0-3 is best done after P0-1, since the applied-value
 recording should capture the corrected write path rather than the latching one.
 

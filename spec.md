@@ -2,36 +2,49 @@
 
 ## Project: Eco-Loop Building Agents ("Eco-Loop")
 
-> Living spec reflecting the **current, implemented** system as of 2026-07-26.
-> **Phases 0–2 are built and verified**: live EMS loop, baseline + metrics harness, and the
-> MCP tool surface with the FR-2 safety clamp and FR-3 audit trail — all exercised end to end
-> by a scripted (non-LLM) client over a full 7-day run. See `docs/architecture.md` for measured
-> results. The LLM agent (Phase 3), Tier-2 features and the dashboard remain
-> **[PLANNED — NOT BUILT]**.
+> Living spec reflecting the **current, implemented** system as of 2026-07-27.
+> **Phases 0–3 are built and verified**: live EMS loop, baseline + metrics harness, the MCP
+> tool surface with the FR-2 safety clamp and FR-3 audit trail, the LLM agent with its provider
+> layer and degradation path, and the savings dashboard. A full 7-day LLM-driven run completed
+> with 85 decisions, zero agent failures and no degradation, delivering **-3.34% total
+> electricity and -13.16% HVAC** against an identical baseline. See `docs/guide/07-results.md` for the
+> numbers and `docs/guide/04-architecture.md` for how it works. Tier-2 features (FR-4 carbon/peak,
+> FR-5 watchdog, FR-6 self-correction) remain **[PLANNED — NOT BUILT]**.
+>
+> Operator and developer documentation lives in [`docs/guide/`](docs/guide/README.md). This file
+> is the system specification; the guide is how to use it.
 
 ---
 
 ## Stack (actual)
 
-**Simulation bridge is real and verified; everything above it is still planned.** The
-`eppy`/BCVTB fallback is no longer needed — the real-time EMS API works.
+**The whole stack is built.** The `eppy`/BCVTB fallback was never needed — the real-time EMS
+API works.
 
 ```
-Simulation  : EnergyPlus 26.1.0, driven via the pyenergyplus real-time EMS API  [BUILT]
-Protocol    : MCP server via official `mcp` Python SDK (FastMCP)
-LLM         : Hosted OSS model w/ function-calling — Llama 3.1 / Qwen2.5 via Groq or Together
-              (primary); Ollama-local as fallback for no-internet demo safety
-Backend     : Python 3.11+, single monolithic process (no web framework — orchestrator script
-              + MCP server, no HTTP layer unless a debug surface is added later)
-Database    : SQLite, single file, local
+Simulation  : EnergyPlus 26.1.0, driven via the pyenergyplus real-time EMS API   [BUILT]
+Protocol    : MCP server via official `mcp` Python SDK (FastMCP), streamable-HTTP [BUILT]
+LLM         : provider layer over three backends, selected by LLM_PROVIDER        [BUILT]
+                openai  — any OpenAI-compatible endpoint (Groq, Together, vLLM)
+                gemini  — Google Generative Language API (needs schema conversion)
+                ollama  — local, for no-internet demo safety
+              Submission run: openai/gpt-oss-120b via Groq.
+Backend     : Python 3.11+, single monolithic process (no web framework — the MCP server
+              runs in a daemon thread inside the EnergyPlus process)              [BUILT]
+Database    : SQLite, single file, local                                         [BUILT]
 DB Client   : stdlib `sqlite3` (no ORM — schema is small enough not to need one)
-Dashboard   : Streamlit, reads directly from the SQLite log
+Dashboard   : one self-contained HTML file, inline SVG, no scripts                [BUILT]
 Auth        : none — single-operator local tool, not applicable
-Infra       : local venv + EnergyPlus binary on the demo machine; Docker only for judge
-              reproducibility, not deployment
+Infra       : local venv + EnergyPlus binary; no Docker
 ```
 
-No Dockerfile, CI config, or repo currently exists. No dependency lockfile yet.
+**Dashboard diverged from the plan.** Streamlit was specified and dropped: a dashboard that
+needs a server running is a liability in a three-minute demo and cannot be committed as
+evidence. `ecoloop/dashboard.py` writes one HTML file with inline SVG, no external requests,
+and it ships in the repository at `runs/ai_7day/dashboard.html`.
+
+Dependencies: `mcp`, `python-dotenv`, `httpx`, `truststore`. No Dockerfile, no CI config, no
+lockfile. Git repository exists.
 
 ---
 
@@ -149,13 +162,23 @@ no-RBAC decision above.
 
 ---
 
-## Frontend Pages & Routes (as implemented)
+## Frontend (as implemented)
 
-**[PLANNED — NOT BUILT]** — single-page Streamlit app, no routing framework.
+**[BUILT]** — no app, no routing, no server. `ecoloop/dashboard.py` writes a single
+self-contained HTML file with inline SVG:
 
-- `/` → **Dashboard** (only page): baseline-vs-AI-driven energy comparison chart, comfort
-  boundary compliance chart, live/most-recent run's audit-trail table (from `actions`), %
-  kWh reduction headline number. No access guard — local tool.
+- four headline cards: total kWh saved %, HVAC kWh saved %, comfort violations, peak demand
+- cumulative building electricity, baseline against AI
+- HVAC electricity per hour, baseline against AI
+- zone temperature against a shaded comfort band
+- the full decision log from `actions`, with each `reason` and clamped rows highlighted
+
+```
+python main.py dashboard runs/ai_7day --against runs/baseline
+```
+
+Charts are hand-drawn polylines. Three lines and two axes did not justify a plotting
+dependency, and a strict no-external-requests page is worth more as committed evidence.
 
 ---
 
@@ -170,54 +193,77 @@ operator runs the orchestrator script and opens the Streamlit dashboard locally.
 
 | Area | Current state |
 |---|---|
-| Rate limiting | Not built. Single local client calling the LLM API — no rate limiter implemented, relies on provider-side limits. |
+| Rate limiting | **Built, and load-bearing.** Free tiers meter this loop hard and a run makes 85–169 decisions, so 429 is the normal case rather than a fault. `_post_retrying` wraps every provider call, retrying up to 6 times on the delay the provider states (a `retry-after` header, Gemini's `RetryInfo`, or Groq's prose). `LLM_MIN_INTERVAL_S` paces requests so a request is not spent discovering the window is shut. Without this, three consecutive rate limits tripped three-strikes and degraded a run that had nothing wrong with it. |
 | Security headers | Not applicable — no HTTP-facing service exists. |
-| Error handling | **Partly built.** The clamp rejects malformed/NaN/out-of-range proposals and `safety.safe_default()` exists; the callback swallows and counts agent exceptions so a failing agent can never stop the simulation. LLM timeout handling and consecutive-failure fallback land in Phase 3. |
+| Error handling | **Built.** The clamp rejects malformed/NaN/out-of-range proposals. Every agent failure stages the safe default rather than leaving the last setpoint latched, tagged `action_source='fallback'`. `LLM_TIMEOUT_S` bounds connect and read. Three consecutive failures stop calling the provider and hand control to rules for the remainder. A blank `reason` is dropped before it reaches the tool. A decision made entirely of holds counts as a decision, not a failure. 15 checks in `tests/test_degradation.py`. |
 | DB query performance | Two indexes exist; timeseries inserts are batched at end of run rather than 3360 mid-callback. Not a concern at single-run scale. |
 | Concurrency safety | **Built.** Two threads touch shared state (EnergyPlus callback + MCP server); one RLock guards it, and the lock is never held across an agent call or a deadlock would follow. SQLite uses one connection with `check_same_thread=False` behind the same discipline. |
 | Deployment status | Not deployed. Local-only, runs on the presenter's machine for the demo/recording. |
-| Testing coverage | Three suites, no framework: `test_safety.py` (FR-2 clamp, 169-pair property check), `test_runner.py` (sim clock, baseline never actuates, energy reconciles with E+ to 0.09%), `test_mcp_roundtrip.py` (full 7-day run driven through MCP by a scripted client). |
-| Latency budget | **Measured.** Callback overhead 0.0016 ms median; a bare 7-day run is 0.83 s. MCP adds ~30 ms per tool call (845 calls = 25 s). LLM cadence set to 60 simulated minutes → 169 decisions per run. See `docs/architecture.md`. |
+| Testing coverage | Five suites, no framework, each a standalone script of asserts: `test_safety.py` (FR-2 clamp, 169-pair property check), `test_runner.py` (sim clock, baseline never actuates, energy reconciles with E+ to 0.09%, actuator latch), `test_mcp_roundtrip.py` (full 7-day run through MCP, scripted client), `test_degradation.py` (15 failure-path checks, no LLM needed), `test_config_and_audit.py` (config is single-sourced, deltas backfilled). The baseline figure of 920.23 kWh is asserted and has held through every refactor. |
+| Latency budget | **Measured.** Callback 0.0016 ms median; a bare 7-day run is 0.83 s. MCP adds ~30 ms per tool call. Model latency is the entire budget: ~1.4 s for gpt-oss-120b, ~1.0 s for llama-3.3-70b, ~19.9 s for gemini-flash-latest. Reported latency excludes deliberate rate-limit waiting, which is reported separately as `rate_limit_wait_s`. **Cadence is set by token quota, not preference**: at ~1770 tokens per decision, a 169-decision hourly run costs ~299K tokens, which no free tier covers with a capable model. The submission run uses a 2-hour cadence, 85 decisions, ~150K tokens. |
 
 ---
 
 ## Environment Variables (as required by the actual code)
 
-**[PLANNED — NOT BUILT]** — no `.env` files exist yet; this is the target shape.
+**[BUILT]** — read once in `ecoloop/config.py`. Nothing re-declares a constant at its point of
+use, and `test_env_actually_drives_config` asserts an override reaches the comfort band and the
+setpoint envelope. Copy `.env.example` to `.env`. Full reference: [`docs/guide/03-configuration.md`](docs/guide/03-configuration.md).
 
-### Orchestrator / MCP server
-```
-# LLM provider
-LLM_PROVIDER=groq              # groq | together | ollama — required
-LLM_MODEL=llama-3.1-70b        # required
+```ini
+# --- required ---
+EPLUS_INSTALL_PATH=            # directory CONTAINING pyenergyplus/ — not a pip package
+IDF_PATH=models/base.idf
+WEATHER_FILE_PATH=models/weather.epw
+
+# --- LLM provider ---
+LLM_PROVIDER=openai            # openai | gemini | ollama
+LLM_MODEL=llama-3.3-70b-versatile
+LLM_BASE_URL=https://api.groq.com/openai/v1   # openai provider only
 LLM_API_KEY=                   # required unless LLM_PROVIDER=ollama
-OLLAMA_HOST=http://localhost:11434   # required only if LLM_PROVIDER=ollama
+OLLAMA_HOST=http://localhost:11434
+LLM_TIMEOUT_S=60               # bounds connect and read on every call
+LLM_MIN_INTERVAL_S=9           # pacing floor, set from the provider's per-minute limit
+LLM_CADENCE_MINUTES=60         # simulated minutes between decisions
 
-# EnergyPlus
-EPLUS_INSTALL_PATH=            # required — path to EnergyPlus install
-IDF_PATH=                      # required — base building model
-WEATHER_FILE_PATH=             # required — .epw file
+# --- building model ---
+ZONES=SPACE1-1,SPACE2-1,SPACE3-1,SPACE4-1,SPACE5-1
+COOL_SETPOINT_SCHEDULE=Clg-SetP-Sch
+HEAT_SETPOINT_SCHEDULE=Htg-SetP-Sch
 
-# Data / logging
-SQLITE_DB_PATH=./ecoloop.db    # optional, defaults to ./ecoloop.db
+# --- comfort band, scored on zone temperature during occupied hours ---
+COMFORT_TEMP_MIN_C=21.0
+COMFORT_TEMP_MAX_C=25.0
 
-# Optional signals (Tier 2)
-CARBON_API_KEY=                # optional — Electricity Maps; falls back to mocked curve if unset
-PEAK_DEMAND_THRESHOLD_KW=      # optional — falls back to a hardcoded constant if unset
+# --- setpoint envelope, distinct from the comfort band (FR-2) ---
+SETPOINT_COOL_MIN_C=22.5       # must be >= COMFORT_TEMP_MIN_C + MIN_DEADBAND_C
+SETPOINT_COOL_MAX_C=25.0
+SETPOINT_HEAT_MIN_C=20.0
+SETPOINT_HEAT_MAX_C=23.0
+MIN_DEADBAND_C=1.5
+SAFE_COOL_C=23.9               # fallback pair = the baseline schedule's own occupied values
+SAFE_HEAT_C=22.2
 
-# Safety bounds (FR-2 — must be set from the real demo building's profile, not left default)
-COMFORT_PMV_MIN=
-COMFORT_PMV_MAX=
+# --- storage and diagnostics ---
+SQLITE_DB_PATH=./ecoloop.db
+MCP_PORT=8765
+ECOLOOP_VERBOSE=               # 1 prints payload, tool calls and every actuator write
 ```
 
-On startup with a missing required variable: **[PLANNED — NOT BUILT]** — intended behavior is
-a fail-fast error before the EnergyPlus process launches, not a partial start. Not yet
-implemented.
+**PMV bounds were dropped.** The original spec listed `COMFORT_PMV_MIN`/`MAX`. PMV needs
+`Thermal Comfort Model 1 Type = Fanger` on all five `People` objects, which the IDF does not
+have. Comfort is scored by temperature band and degree-hours instead, which the baseline
+satisfies with zero violations.
 
-### Dashboard (Streamlit)
-```
-SQLITE_DB_PATH=./ecoloop.db    # required — must match orchestrator's path to read the same log
-```
+**Carbon and peak variables are not read by any code** and are therefore not listed. They
+return when FR-4 is built.
+
+On startup with a missing required variable: **[BUILT]** — `require()` raises before EnergyPlus
+launches, naming the variable, rather than failing partway through a run.
+
+> `.env` must be UTF-8 **without a BOM**. PowerShell's `Set-Content -Encoding utf8` writes one,
+> which makes the first variable in the file parse as `﻿EPLUS_INSTALL_PATH` and appear
+> missing.
 
 ---
 
@@ -226,7 +272,7 @@ SQLITE_DB_PATH=./ecoloop.db    # required — must match orchestrator's path to 
 - **Built and exceeds original scope:** the FR-2 clamp. The design called for bounds checking;
   what shipped also enforces a minimum deadband against the zone's *live* setpoints and re-runs
   at write time on every timestep. Both were forced by a real EnergyPlus fatal error, not added
-  speculatively — see `docs/architecture.md`.
+  speculatively — see `docs/project/phase-record.md`.
 - **Built as originally scoped:** live EMS loop, baseline methodology, MCP tool surface,
   SQLite audit trail with a required `reason`.
 - **Built differently:** `actions` stores cooling and heating separately rather than one
@@ -236,6 +282,20 @@ SQLITE_DB_PATH=./ecoloop.db    # required — must match orchestrator's path to 
   objects. Neither is in the IDF, and comfort is already scored by temperature band and
   degree-hours, which the baseline satisfies cleanly. Revisit only if time remains after the
   deliverables.
-- **Not built yet:** LLM agent (Phase 3), carbon/peak signals (FR-4), watchdog (FR-5),
-  EnergyPlus self-correction (FR-6), multi-agent debate (FR-7), pre-conditioning (FR-8),
-  Streamlit dashboard.
+- **Built, and the reason the result exists:** the prompt. Not in the original plan as a
+  design surface at all, but the first live run produced a bad policy with zero clamps, and the
+  cause was entirely prompt-side. The prompt now states which direction saves energy before
+  anything else, and the payload carries a `you_set` column so the model can see its own
+  previous move. Two tests assert those properties. See `docs/guide/07-results.md`.
+- **Built differently from the plan:** the dashboard is one self-contained HTML file rather
+  than a Streamlit app, for the reason given under Stack.
+- **Built beyond the plan:** `main.py replay` re-renders a finished run's decision loop from the
+  audit trail, making the loop demonstrable without provider quota; `main.py actions` prints
+  the audit trail without needing a `sqlite3` CLI.
+- **Not built:** carbon/peak signals (FR-4), watchdog (FR-5), EnergyPlus self-correction
+  (FR-6), multi-agent debate (FR-7), pre-conditioning (FR-8). The `anomalies` and
+  `eplus_errors` tables and the `watchdog_fallback` action source are reserved for them.
+- **Known open item:** deliverable 2 of the problem statement asks for "modified versions
+  generated during runtime evaluation". Eco-Loop actuates setpoints live rather than emitting
+  modified IDFs, so this is not satisfied as literally worded. Either FR-6 or an effective
+  per-run IDF export would close it.

@@ -10,7 +10,7 @@ the only thing that differs is request shape. `LLM_PROVIDER` switches between th
 NOTE ON THE HACKATHON REQUIREMENT: the problem statement asks for an open-source LLM. Gemini is
 proprietary, so a submission run driven by it does not meet that requirement. The provider layer
 exists so switching to Llama 3.3 via Groq, or a local Ollama model, is a change to two lines in
-`.env` and nothing else. See docs/architecture.md.
+`.env` and nothing else. See docs/project/phase-record.md.
 
 The agent never talks to EnergyPlus. It reads state and proposes setpoints through MCP tools;
 the tool clamps and stages, and the EnergyPlus callback writes. Every failure mode here degrades
