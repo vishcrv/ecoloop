@@ -156,7 +156,11 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "tools": to_gemini_tools(tools),
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
+        # Thinking tokens count against maxOutputTokens on this model. A measured decision
+        # spends ~550 of them before writing anything, so a 1024 budget left some responses
+        # with no room for an answer at all: finishReason MAX_TOKENS, zero parts, which the
+        # agent correctly read as a failure. The output itself is five short tool calls.
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
     }
     headers = {"x-goog-api-key": key, "content-type": "application/json"}
     # The free tier allows 5 requests a minute and a run makes 169 of them, so 429 is the
@@ -179,6 +183,13 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
     if not candidates:
         raise LLMError(f"gemini returned no candidates: {json.dumps(data)[:300]}")
     parts = candidates[0].get("content", {}).get("parts") or []
+    if not parts:
+        # Say why. An empty candidate is MAX_TOKENS, SAFETY or RECITATION, and they call for
+        # different fixes; "no tool call and no explanation" in the log said none of them.
+        raise LLMError(
+            f"gemini returned no parts, finishReason={candidates[0].get('finishReason')}, "
+            f"usage={data.get('usageMetadata')}"
+        )
     calls, text = [], []
     for p in parts:
         if "functionCall" in p:
