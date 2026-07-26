@@ -90,6 +90,30 @@ def test_gemini_tool_shape(client):
     print(f"gemini declarations ok: {sorted(decls)}")
 
 
+class _Resp:
+    def __init__(self, body, headers=None):
+        self._body, self.headers = body, headers or {}
+
+    def json(self):
+        return self._body
+
+
+def test_retry_delay_reads_every_provider():
+    """Each provider states the wait differently, and getting it wrong means either burning
+    a strike on a queue or sleeping 20s when 2s would do."""
+    groq = _Resp({"error": {"message": "Rate limit reached ... Please try again in 4.86s. "
+                                       "Need more tokens?", "code": "rate_limit_exceeded"}})
+    assert abs(agent_mod._retry_delay(groq) - 5.86) < 1e-6, agent_mod._retry_delay(groq)
+
+    gemini = _Resp({"error": {"details": [
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "29s"}]}})
+    assert agent_mod._retry_delay(gemini) == 29.0
+
+    assert agent_mod._retry_delay(_Resp({}, {"retry-after": "7"})) == 7.0
+    assert agent_mod._retry_delay(_Resp({"nonsense": 1}), default=3.0) == 3.0
+    print("retry delay ok: groq prose, gemini RetryInfo, retry-after header, fallback")
+
+
 def test_prompt_payload_is_compact(client):
     text = agent_mod.render_state(SNAPSHOT)
     assert "SPACE1-1" in text and "24.2" in text
@@ -241,6 +265,7 @@ if __name__ == "__main__":
     try:
         test_schema_sanitizer()
         test_gemini_tool_shape(client)
+        test_retry_delay_reads_every_provider()
         test_prompt_payload_is_compact(client)
         test_provider_raises(client)
         test_provider_hangs(client)

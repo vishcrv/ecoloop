@@ -19,6 +19,7 @@ to a safe setpoint rather than to no write at all.
 
 import json
 import os
+import re
 import time
 
 import httpx
@@ -123,9 +124,11 @@ def to_gemini_tools(openai_tools: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------------------------
 # Providers. Each returns {"text": str, "tool_calls": [{"name":..., "args": {...}}]}
 # --------------------------------------------------------------------------------------------
-RATE_LIMIT_RETRIES = 5
-# Seconds to leave between provider requests. Cheaper to wait for the quota window than to
-# spend a request discovering it is closed: 60/5 RPM = 12s, plus a second of slack.
+RATE_LIMIT_RETRIES = 6
+# Seconds to leave between provider requests. Free tiers meter this loop hard and the binding
+# limit differs by provider: Gemini counts requests per minute, Groq counts *tokens* per minute
+# (12000, against roughly 1650 per decision, so about 7 decisions a minute). Waiting is cheaper
+# than spending a request to discover the window is shut. Set per provider in .env.
 MIN_REQUEST_INTERVAL_S = float(os.environ.get("LLM_MIN_INTERVAL_S", 13))
 _last_request = 0.0
 
@@ -139,14 +142,45 @@ def _pace():
 
 
 def _retry_delay(response, default: float = 20.0) -> float:
-    """Seconds Google asked us to wait, from the RetryInfo detail or the message text."""
+    """How long the provider asked us to wait. Every provider says it differently."""
+    header = response.headers.get("retry-after")
+    if header:
+        try:
+            return float(header)
+        except ValueError:
+            pass
     try:
-        for d in response.json()["error"].get("details", []):
-            if d.get("@type", "").endswith("RetryInfo"):
-                return float(str(d.get("retryDelay", "")).rstrip("s") or default)
+        err = response.json()["error"]
     except (ValueError, KeyError, TypeError):
-        pass
+        return default
+    if isinstance(err, dict):
+        for d in err.get("details", []) or []:  # Gemini: a RetryInfo detail
+            if isinstance(d, dict) and d.get("@type", "").endswith("RetryInfo"):
+                return float(str(d.get("retryDelay", "")).rstrip("s") or default)
+        # Groq: only prose. "Please try again in 4.86s".
+        match = re.search(r"try again in ([\d.]+)s", str(err.get("message", "")))
+        if match:
+            return float(match.group(1)) + 1.0  # a second of slack; the window is not exact
     return default
+
+
+def _post_retrying(url, body, headers, timeout, label):
+    """POST, honouring 429 rather than treating a queue as a model failure.
+
+    Rate limits are the normal case on a free tier: one run makes 169 decisions. Three
+    refusals in a row would trip the three-strikes rule and degrade a run that had nothing
+    wrong with it, which is exactly what happened on the first Groq attempt.
+    """
+    for attempt in range(RATE_LIMIT_RETRIES):
+        _pace()
+        r = httpx.post(url, json=body, timeout=timeout, headers=headers)
+        if r.status_code != 429:
+            return r
+        wait = min(_retry_delay(r), 65.0)
+        print(f"[llm] {label} rate limited ({attempt + 1}/{RATE_LIMIT_RETRIES}), "
+              f"waiting {wait:.0f}s", flush=True)
+        time.sleep(wait)
+    return r
 
 
 def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
@@ -163,19 +197,7 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
     }
     headers = {"x-goog-api-key": key, "content-type": "application/json"}
-    # The free tier allows 5 requests a minute and a run makes 169 of them, so 429 is the
-    # expected case rather than an error. Google returns the wait it wants; honour it and
-    # keep trying. One retry was not enough: the retry itself lands inside the same minute
-    # window, and three refusals in a row would degrade the run over a queue, not a fault.
-    for attempt in range(RATE_LIMIT_RETRIES):
-        _pace()
-        r = httpx.post(url, json=body, timeout=timeout, headers=headers)
-        if r.status_code != 429:
-            break
-        wait = min(_retry_delay(r), 65.0)
-        print(f"[llm] rate limited ({attempt + 1}/{RATE_LIMIT_RETRIES}), waiting {wait:.0f}s",
-              flush=True)
-        time.sleep(wait)
+    r = _post_retrying(url, body, headers, timeout, "gemini")
     if r.status_code != 200:
         raise LLMError(f"gemini {r.status_code}: {r.text[:400]}")
     data = r.json()
@@ -202,17 +224,18 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
 
 def call_openai_compatible(system: str, user: str, tools: list[dict], model: str, key: str,
                            timeout: float, base_url: str) -> dict:
-    r = httpx.post(
+    r = _post_retrying(
         f"{base_url.rstrip('/')}/chat/completions",
-        json={
+        {
             "model": model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
             "tools": tools,
             "temperature": 0.2,
         },
-        timeout=timeout,
-        headers={"Authorization": f"Bearer {key}", "content-type": "application/json"},
+        {"Authorization": f"Bearer {key}", "content-type": "application/json"},
+        timeout,
+        base_url,
     )
     if r.status_code != 200:
         raise LLMError(f"{base_url} {r.status_code}: {r.text[:400]}")
