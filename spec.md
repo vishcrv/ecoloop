@@ -37,9 +37,15 @@ No Dockerfile, CI config, or repo currently exists. No dependency lockfile yet.
 
 ## Database Schema (as implemented)
 
-**[PLANNED — NOT BUILT]** — schema below is the design target for Tier 1–2 of
-`requirements.md`. All tables use integer autoincrement primary keys (simplest fit for a
-single-writer local SQLite file; no distributed-ID need at this scale).
+**[BUILT]** — `ecoloop/db.py`. All tables use integer autoincrement primary keys (simplest fit
+for a single-writer local SQLite file; no distributed-ID need at this scale). Two changes from
+the original design, both driven by what the code actually needed:
+
+- `actions` splits `proposed_setpoint`/`final_setpoint` into separate cooling and heating
+  columns, because the clamp can move the heating side even when only cooling was proposed.
+  It also gained `clamp_note`, so the audit row records *why* a value changed.
+- a `timeseries` table was added. The dashboard needs the curves, and re-parsing CSVs at render
+  time is worse than 3360 rows per run.
 
 ### `runs`
 - `run_id` INTEGER PRIMARY KEY AUTOINCREMENT
@@ -67,7 +73,13 @@ single-writer local SQLite file; no distributed-ID need at this scale).
 - `comfort_delta` REAL, nullable
 - `action_source` TEXT — `llm` | `watchdog_fallback` | `hardcoded` (Tier-0 proof), NOT NULL
 
-### `anomalies` — **[PLANNED — NOT BUILT, Tier 2 / FR-5]**
+### `timeseries` — **[BUILT]**
+- `id`, `run_id` FK, `sim_time` TEXT, `zone` TEXT
+- `zone_temp_c`, `occupants`, `cooling_sp_c`, `heating_sp_c`, `outdoor_temp_c` REAL
+- `facility_electricity_j`, `hvac_electricity_j` REAL — HVAC is tracked separately because
+  lights and plug loads are ~75% of the bill and dilute any facility-level percentage
+
+### `anomalies` — **[TABLE CREATED, unused until Tier 2 / FR-5]**
 - `id` INTEGER PRIMARY KEY AUTOINCREMENT
 - `run_id` INTEGER — FK → `runs.run_id`, NOT NULL
 - `zone` TEXT, NOT NULL
@@ -75,7 +87,7 @@ single-writer local SQLite file; no distributed-ID need at this scale).
 - `description` TEXT, NOT NULL
 - `fallback_triggered` INTEGER (boolean 0/1), NOT NULL
 
-### `eplus_errors` — **[PLANNED — NOT BUILT, self-correction gap-closer / FR-6]**
+### `eplus_errors` — **[TABLE CREATED, unused until FR-6]**
 - `id` INTEGER PRIMARY KEY AUTOINCREMENT
 - `run_id` INTEGER — FK → `runs.run_id`, NOT NULL
 - `timestamp` TEXT (ISO timestamp), NOT NULL
@@ -83,9 +95,9 @@ single-writer local SQLite file; no distributed-ID need at this scale).
 - `proposed_fix` TEXT, nullable
 - `applied` INTEGER (boolean 0/1), NOT NULL, default 0
 
-> **Indexes:** none exist yet (no tables exist yet). Planned: index `actions.run_id` and
-> `actions.timestamp` together once query volume from the dashboard makes it necessary —
-> not needed at single-demo-run scale, don't build ahead of the actual bottleneck.
+> **Indexes:** `idx_timeseries_run (run_id, sim_time)` and `idx_actions_run (run_id, timestamp)`
+> exist. Added when the tables were created rather than deferred — `timeseries` is the one that
+> actually grows (3360 rows/run) and both are the dashboard's only access patterns.
 
 ---
 
@@ -99,16 +111,22 @@ judges), this section gets added at that point, not before.
 
 ## API Endpoints (as implemented)
 
-**[PLANNED — NOT BUILT]** — Eco-Loop's "API" is the MCP tool surface the LLM calls, not an
-HTTP API. Documented here since it plays the equivalent role in this system.
+Eco-Loop's "API" is the MCP tool surface the LLM calls, not an HTTP API. Served by FastMCP
+(`mcp` 1.28.1) over streamable-HTTP on `127.0.0.1:8765`, in a daemon thread inside the
+EnergyPlus process.
 
-**MCP server — state & control tools** (Tier 1, FR-1/FR-2)
-- `TOOL  get_state(zone?) → JSON snapshot`: zone temp, CO2, PMV, energy draw, occupancy,
-  current targets for one zone or all zones.
-- `TOOL  set_setpoint(zone, value) → confirmation`: proposes a setpoint. Every call passes
-  through the FR-2 Python validator before any write reaches EnergyPlus — reject/clamp
-  outside `[min, max]` comfort/safety bounds. This validator runs in the tool handler, not in
-  the LLM's control.
+**MCP server — state & control tools** (Tier 1, FR-1/FR-2) — **[BUILT]**
+- `TOOL  get_state(zone?) → JSON snapshot`: sim time, outdoor temp, facility and HVAC
+  electricity, and per-zone air temperature, occupancy and current setpoints — plus the
+  setpoint bounds and comfort band, so the model can aim inside the envelope rather than
+  discover it by being clamped. CO2 and PMV are **not** in the payload (see Divergence).
+- `TOOL  set_setpoint(zone, reason, cooling?, heating?) → confirmation`: proposes setpoints.
+  Every call passes the FR-2 validator before any write reaches EnergyPlus. `reason` is
+  required — a call without one is rejected, not logged blank.
+  The tool **stages** the value; the EnergyPlus callback performs the actuator write, so all
+  E+ API calls stay on the thread E+ owns. The clamp additionally re-runs at write time on
+  every timestep, because a setpoint valid when proposed can collide with a scheduled
+  setpoint an hour later.
 
 **MCP server — signal tools** (Tier 2, FR-4)
 - `TOOL  get_grid_signal() → {carbon_intensity, peak_demand_threshold, current_load}`:
@@ -150,12 +168,12 @@ operator runs the orchestrator script and opens the Streamlit dashboard locally.
 |---|---|
 | Rate limiting | Not built. Single local client calling the LLM API — no rate limiter implemented, relies on provider-side limits. |
 | Security headers | Not applicable — no HTTP-facing service exists. |
-| Error handling | Not built. Design intent (FR-2): malformed/timeout LLM responses must degrade to a safe default, never a silent no-write. Not yet verified in code. |
-| DB query performance | Not built. No indexes exist (see Database Schema note); not a concern at single-run demo scale. |
-| Concurrency safety | Not built. Single-writer SQLite, single orchestrator process — no concurrent-write scenario expected, not yet stress-tested. |
+| Error handling | **Partly built.** The clamp rejects malformed/NaN/out-of-range proposals and `safety.safe_default()` exists; the callback swallows and counts agent exceptions so a failing agent can never stop the simulation. LLM timeout handling and consecutive-failure fallback land in Phase 3. |
+| DB query performance | Two indexes exist; timeseries inserts are batched at end of run rather than 3360 mid-callback. Not a concern at single-run scale. |
+| Concurrency safety | **Built.** Two threads touch shared state (EnergyPlus callback + MCP server); one RLock guards it, and the lock is never held across an agent call or a deadlock would follow. SQLite uses one connection with `check_same_thread=False` behind the same discipline. |
 | Deployment status | Not deployed. Local-only, runs on the presenter's machine for the demo/recording. |
-| Testing coverage | None yet. Tier-0 prerequisite run (1 sensor, 1 hardcoded setpoint, multi-day) is the first real validation, not a formal test suite. |
-| Latency budget | Undefined. Explicitly deferred until the Tier-0 timing run produces a real per-timestep round-trip number — see `requirements.md` §9. |
+| Testing coverage | Three suites, no framework: `test_safety.py` (FR-2 clamp, 169-pair property check), `test_runner.py` (sim clock, baseline never actuates, energy reconciles with E+ to 0.09%), `test_mcp_roundtrip.py` (full 7-day run driven through MCP by a scripted client). |
+| Latency budget | **Measured.** Callback overhead 0.0016 ms median; a bare 7-day run is 0.83 s. MCP adds ~30 ms per tool call (845 calls = 25 s). LLM cadence set to 60 simulated minutes → 169 decisions per run. See `docs/architecture.md`. |
 
 ---
 
@@ -201,9 +219,19 @@ SQLITE_DB_PATH=./ecoloop.db    # required — must match orchestrator's path to 
 
 ## Divergence From Original Plan (for historical context)
 
-- **Built and exceeds original scope:** none — nothing is built yet.
-- **Built as originally scoped:** none — nothing is built yet.
-- **Not built:** everything in this spec. No repo, no stub files, no scaffolding exists yet.
-  First code to be written is the Tier-0 prerequisite (live EMS loop, 1 sensor → 1 hardcoded
-  setpoint) per `requirements.md` §8. This spec should be revisited and updated section-by-
-  section as each tier lands, rather than rewritten wholesale at the end.
+- **Built and exceeds original scope:** the FR-2 clamp. The design called for bounds checking;
+  what shipped also enforces a minimum deadband against the zone's *live* setpoints and re-runs
+  at write time on every timestep. Both were forced by a real EnergyPlus fatal error, not added
+  speculatively — see `docs/architecture.md`.
+- **Built as originally scoped:** live EMS loop, baseline methodology, MCP tool surface,
+  SQLite audit trail with a required `reason`.
+- **Built differently:** `actions` stores cooling and heating separately rather than one
+  setpoint pair; a `timeseries` table was added for the dashboard.
+- **Dropped from the `get_state` payload:** CO2 needs a `ZoneAirContaminantBalance` object and a
+  generation schedule; PMV needs `Thermal Comfort Model 1 Type = Fanger` on all five `People`
+  objects. Neither is in the IDF, and comfort is already scored by temperature band and
+  degree-hours, which the baseline satisfies cleanly. Revisit only if time remains after the
+  deliverables.
+- **Not built yet:** LLM agent (Phase 3), carbon/peak signals (FR-4), watchdog (FR-5),
+  EnergyPlus self-correction (FR-6), multi-agent debate (FR-7), pre-conditioning (FR-8),
+  Streamlit dashboard.
