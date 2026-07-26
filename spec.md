@@ -72,6 +72,10 @@ the original design, both driven by what the code actually needed:
 - `energy_delta` REAL, nullable (populated post-hoc once the timestep resolves)
 - `comfort_delta` REAL, nullable
 - `action_source` TEXT — `llm` | `watchdog_fallback` | `hardcoded` (Tier-0 proof), NOT NULL
+- `applied_cooling` / `applied_heating` REAL, `applied_note` TEXT, `applied_at` TEXT —
+  what EnergyPlus actually received. The decision-time clamp records intent; the
+  write-time clamp runs again against the live schedule and can change the pair before
+  it reaches the plant, so without these the log can contradict the building.
 
 ### `timeseries` — **[BUILT]**
 - `id`, `run_id` FK, `sim_time` TEXT, `zone` TEXT

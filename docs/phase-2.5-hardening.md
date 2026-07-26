@@ -14,7 +14,7 @@ listed so they are not rediscovered later.
 |---|---|---|---|
 | 1 | Actuator latch destroys the overnight setback | P0 | FIXED. Correctness: a schedule is overridden indefinitely. +3.2% HVAC in a January week, negligible in July |
 | 2 | Decision cadence depends on host timezone | P0 | FIXED. Was non-reproducible; decisions fired at :30 not :00 |
-| 3 | Audit trail records the staged value, not the written one | P0 | FR-3 log disagrees with the building |
+| 3 | Audit trail records the staged value, not the written one | P0 | FIXED. FR-3 log could disagree with the building |
 | 4 | Handle-resolution failure reports success | P0 | FIXED. Was exit 0 with zero rows |
 | 5 | Comfort band defined in three places, env vars read by nobody | P1 | Config changes silently ignored |
 | 6 | `action_source` is always `llm` | P1 | Cannot distinguish LLM from fallback in the log |
@@ -231,7 +231,7 @@ because timesteps are labelled by their end time, so 169 decisions is correct fo
 
 ---
 
-## P0-3. The audit trail records the staged value, not what was written
+## P0-3. The audit trail records the staged value, not what was written  [FIXED]
 
 ### Evidence
 
@@ -248,6 +248,30 @@ Reproduced: staging cooling 22.5 against a live heating setpoint of 22.2 gives
 
 The `actions` row for that decision says heating was untouched. The building saw heating move
 to 21.0. For a deliverable whose whole point is explainability, the log contradicts the plant.
+
+### Resolution
+
+Fixed with option (a) from the investigation, chosen because one row per decision is the shape
+the dashboard table wants.
+
+`actions` gains `applied_cooling`, `applied_heating`, `applied_note` and `applied_at`. The
+existing decision row keeps recording intent: what the model proposed, its reason, and the
+decision-time clamp. `db.record_applied` then attaches the pair EnergyPlus actually received to
+the most recent decision for that zone that is not yet marked applied. When a change originates
+from the write-time guard with no decision behind it, a standalone row is inserted instead,
+tagged with the mode and carrying its own reason.
+
+Written only when the applied pair changes, not on all 672 timesteps, so a seven-day run still
+produces 845 rows rather than 3360. An `ALTER TABLE` migration runs on connect, because
+`CREATE TABLE IF NOT EXISTS` will not add columns to a database an earlier build already wrote.
+
+Guarded by `test_audit_trail_records_what_the_plant_received`, which stages a cooling value that
+collides with the occupied heating schedule and asserts the log records the heating move:
+
+```
+applied audit ok: proposed cooling 22.5, applied 22.5/21.0
+                  (deadband 0.30 < 1.5: heating 22.20 -> 21.00)
+```
 
 ### Investigation prompt
 

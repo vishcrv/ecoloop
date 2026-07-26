@@ -108,6 +108,49 @@ def test_reason_is_enforced_by_the_schema():
     print("reason enforcement ok")
 
 
+def test_audit_trail_records_what_the_plant_received(client):
+    """The decision-time clamp and the write-time clamp can disagree.
+
+    Staging cooling at 22.5 is legal on its own, but it comes within 0.3 K of the occupied
+    heating schedule (22.2), so the write-time guard moves heating to 21.0 before EnergyPlus
+    sees it. The decision row alone says heating was untouched. Without the applied columns the
+    audit trail contradicts the building, which defeats the point of having one.
+    """
+    import shutil
+
+    run_out = ROOT / "runs" / "_test_applied"
+    shutil.rmtree(run_out, ignore_errors=True)
+
+    def scripted(snapshot):
+        for zone in snapshot["zones"]:
+            client.call("set_setpoint", {
+                "zone": zone, "cooling": 22.5,
+                "reason": "hold a tight band to test the write-time guard",
+            })
+
+    from ecoloop import runner
+
+    report = runner.run(
+        eplus_path=os.environ["EPLUS_INSTALL_PATH"],
+        idf="models/base.idf", epw="models/weather.epw", out_dir=str(run_out),
+        mode="ai", decide=scripted, cadence_minutes=60,
+    )
+    assert report["exit_code"] == 0 and not report["failed"], report
+
+    rows = db.connect().execute(
+        "SELECT * FROM actions WHERE run_id=? AND applied_heating IS NOT NULL"
+        " AND applied_heating != 22.2 ORDER BY id LIMIT 5", (report["run_id"],)).fetchall()
+    assert rows, "no audit row records the heating value the guard actually wrote"
+    r = rows[0]
+    assert r["applied_heating"] == 21.0, dict(r)
+    assert "deadband" in (r["applied_note"] or ""), r["applied_note"]
+    # The proposal itself never mentioned heating; the log must still show what happened.
+    assert r["proposed_heating"] is None or r["proposed_heating"] != r["applied_heating"]
+    print(f"applied audit ok: proposed cooling {r['proposed_cooling']}, "
+          f"applied {r['applied_cooling']}/{r['applied_heating']} ({r['applied_note']})")
+    shutil.rmtree(run_out, ignore_errors=True)
+
+
 def test_full_run_through_mcp(client):
     """The real proof: 672 timesteps of EnergyPlus driven entirely through MCP tool calls."""
     run_out = ROOT / "runs" / "_test_mcp"
@@ -181,6 +224,7 @@ if __name__ == "__main__":
         test_state_payload_carries_bounds(client)
         test_audit_row_is_written(client)
         test_reason_is_enforced_by_the_schema()
+        test_audit_trail_records_what_the_plant_received(client)
         test_full_run_through_mcp(client)
         print("all MCP checks passed")
     finally:

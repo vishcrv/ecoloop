@@ -92,6 +92,7 @@ class ControlLoop:
         self.releases = 0
         self.ticks = 0
         self.failure_reason = None
+        self._last_applied: dict = {}
 
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
@@ -219,6 +220,23 @@ class ControlLoop:
         self._last_bucket = bucket
         return True
 
+    def _record_applied(self, zone, sim_time, cooling, heating, note):
+        """Persist the applied pair when it changes. Baseline never actuates, so it has
+        nothing to record and stays out of the actions table entirely."""
+        if self.mode == "baseline":
+            return
+        pair = (cooling, heating)
+        if self._last_applied.get(zone) == pair:
+            return
+        self._last_applied[zone] = pair
+        run_id = shared_state.run_id()
+        if run_id is None:
+            return
+        from ecoloop import db
+
+        db.record_applied(run_id, sim_time, zone, cooling, heating, note,
+                          source=f"{self.mode}_write")
+
     def on_timestep(self, state):
         """E+ calls this synchronously — the sim clock is stopped while we're in here.
         Nothing may raise out of this function; an exception here kills the run."""
@@ -294,6 +312,13 @@ class ControlLoop:
                     else:
                         ex.set_actuator_value(state, handle, value)
                         self.overrides += 1
+
+                # Close the loop on the audit trail. The decision-time row records what the
+                # model asked for; this records what the plant received, which can differ
+                # because the write-time clamp runs again against the live schedule. Written
+                # only when the applied pair changes, not on all 672 timesteps.
+                self._record_applied(zone, snapshot["sim_time"], cool, heat,
+                                     final.as_dict()["note"] if self.mode != "baseline" else None)
 
             for zone, z in snapshot["zones"].items():
                 self.rows.append(

@@ -41,7 +41,14 @@ CREATE TABLE IF NOT EXISTS actions (
     reason            TEXT NOT NULL,
     energy_delta      REAL,
     comfort_delta     REAL,
-    action_source     TEXT NOT NULL       -- llm | fallback | watchdog_fallback | scripted
+    action_source     TEXT NOT NULL,      -- llm | fallback | watchdog_fallback | scripted
+    -- What EnergyPlus actually received. The decision-time clamp above records intent; the
+    -- write-time clamp runs again against the live schedule and can change the pair before it
+    -- reaches the plant, so without these columns the log can contradict the building.
+    applied_cooling   REAL,
+    applied_heating   REAL,
+    applied_note      TEXT,
+    applied_at        TEXT                -- sim clock at which this pair took effect
 );
 
 CREATE TABLE IF NOT EXISTS timeseries (
@@ -92,8 +99,23 @@ def connect(path: str | None = None) -> sqlite3.Connection:
             _conn = sqlite3.connect(path, check_same_thread=False)
             _conn.row_factory = sqlite3.Row
             _conn.executescript(SCHEMA)
+            _migrate(_conn)
             _conn.commit()
         return _conn
+
+
+def _migrate(conn: sqlite3.Connection):
+    """CREATE TABLE IF NOT EXISTS does not add columns to a table that already exists, so a
+    database written by an earlier build keeps its old shape. Add what is missing."""
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(actions)")}
+    for column, decl in (
+        ("applied_cooling", "REAL"),
+        ("applied_heating", "REAL"),
+        ("applied_note", "TEXT"),
+        ("applied_at", "TEXT"),
+    ):
+        if column not in have:
+            conn.execute(f"ALTER TABLE actions ADD COLUMN {column} {decl}")
 
 
 def close():
@@ -150,6 +172,40 @@ def log_action(
         )
         connect().commit()
         return cur.lastrowid
+
+
+def record_applied(run_id, sim_time, zone, cooling, heating, note, source="write_time_clamp"):
+    """Record the pair EnergyPlus actually received.
+
+    Attaches to the most recent decision for this zone that has not yet been marked applied,
+    so one row still represents one decision and the dashboard table keeps its shape. When a
+    change originates from the write-time guard rather than from a decision, there is no such
+    row, so a standalone row is inserted instead with its own reason.
+    """
+    with _lock:
+        conn = connect()
+        row = conn.execute(
+            "SELECT id FROM actions WHERE run_id=? AND zone=? AND applied_at IS NULL"
+            " ORDER BY id DESC LIMIT 1",
+            (run_id, zone),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "UPDATE actions SET applied_cooling=?, applied_heating=?, applied_note=?,"
+                " applied_at=? WHERE id=?",
+                (cooling, heating, note, sim_time, row["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO actions (run_id, timestamp, zone, final_cooling, final_heating,"
+                " was_clamped, clamp_note, reason, action_source, applied_cooling,"
+                " applied_heating, applied_note, applied_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, sim_time, zone, cooling, heating, 1, note,
+                 f"safety guard changed the setpoint pair: {note}", source,
+                 cooling, heating, note, sim_time),
+            )
+        conn.commit()
 
 
 def log_timeseries(run_id: int, rows: list[dict]):
