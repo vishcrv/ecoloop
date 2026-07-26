@@ -3,9 +3,11 @@
 ## Project: Eco-Loop Building Agents ("Eco-Loop")
 
 > Living spec reflecting the **current, implemented** system as of 2026-07-26.
-> **Phase 0 is built and verified** (live EMS loop, 1 sensor → 1 hardcoded setpoint, 7-day run,
-> timed — see `docs/architecture.md`). Everything else remains **[PLANNED — NOT BUILT]** and
-> flips as each phase of `docs/implementation-plan.md` lands.
+> **Phases 0–2 are built and verified**: live EMS loop, baseline + metrics harness, and the
+> MCP tool surface with the FR-2 safety clamp and FR-3 audit trail — all exercised end to end
+> by a scripted (non-LLM) client over a full 7-day run. See `docs/architecture.md` for measured
+> results. The LLM agent (Phase 3), Tier-2 features and the dashboard remain
+> **[PLANNED — NOT BUILT]**.
 
 ---
 

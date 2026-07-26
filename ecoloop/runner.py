@@ -15,7 +15,11 @@ import csv
 import statistics
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+
+from ecoloop import safety
+from ecoloop import state as shared_state
 
 ZONES = ("SPACE1-1", "SPACE2-1", "SPACE3-1", "SPACE4-1", "SPACE5-1")
 
@@ -49,20 +53,28 @@ def load_api(eplus_path: str):
 class ControlLoop:
     """One callback per zone timestep: read every zone, optionally write setpoints, log."""
 
-    def __init__(self, api, mode: str, out_dir: Path, decide=None, zones=ZONES):
+    def __init__(self, api, mode: str, out_dir: Path, decide=None, zones=ZONES,
+                 cadence_minutes: int = 60):
         self.api = api
         self.ex = api.exchange
         self.mode = mode
         self.out_dir = out_dir
         self.zones = zones
-        # decide(snapshot) -> {zone: (cool_sp, heat_sp)}; only consulted in `ai` mode.
+        # decide(snapshot) stages setpoints via the MCP tools; only called in `ai` mode, and
+        # only on the supervisory cadence.
         self.decide = decide
+        self.cadence_minutes = cadence_minutes
 
         self.handles = None
         self.actuator_route = None
         self.timings: list[float] = []
         self.rows: list[dict] = []
         self.errors = 0
+        self._last_bucket = None
+        self.decisions = 0
+        self.decision_failures = 0
+        self.decision_seconds = 0.0
+        self.write_clamps = 0
 
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
@@ -107,25 +119,30 @@ class ControlLoop:
         print(f"[handles] resolved {len(h)} handles for {len(self.zones)} zones", flush=True)
         return True
 
-    def _stamp(self, state) -> str:
-        """Sim-clock label for the *end* of the current zone timestep.
+    def _stamp_dt(self, state) -> datetime:
+        """Sim clock for the *end* of the current zone timestep, as a real datetime.
 
-        Deliberately not built from `ex.minutes()`: that reflects the HVAC system sub-timestep,
-        which varies with convergence and produces nonsense like 09:65. The zone timestep index
-        is stable, so derive minutes from it instead.
+        Two traps, both hit in practice:
+          - `ex.minutes()` reports the HVAC system sub-timestep, which varies with convergence
+            and yields nonsense like 09:65. The zone timestep index is stable, so minutes are
+            derived from it instead.
+          - the final timestep of a day is hour 24, and EnergyPlus still reports the *old* date
+            for it. Formatting `hour % 24` by hand therefore labels midnight-of-the-next-day as
+            00:00 of the day that just ended — which puts the row out of order and, at hourly
+            cadence, looks like a fresh decision window. Letting timedelta carry the rollover
+            fixes the label and the cadence in one place.
         """
         ex = self.ex
         per_hour = ex.num_time_steps_in_hour(state)
-        minute = int(round(ex.zone_time_step_number(state) * 60 / per_hour))
-        hour = int(ex.hour(state))
-        if minute >= 60:  # end-of-hour tick belongs to the next hour's :00
-            hour, minute = hour + 1, 0
-        return (
-            f"{int(ex.month(state)):02d}-{int(ex.day_of_month(state)):02d} "
-            f"{hour % 24:02d}:{minute:02d}"
-        )
+        minutes = int(round(ex.zone_time_step_number(state) * 60 / per_hour))
+        year = int(ex.year(state)) or 2013
+        base = datetime(year, int(ex.month(state)), int(ex.day_of_month(state)))
+        return base + timedelta(hours=int(ex.hour(state)), minutes=minutes)
 
-    def _control(self, state, snapshot: dict) -> dict:
+    def _stamp(self, state) -> str:
+        return self._stamp_dt(state).strftime("%m-%d %H:%M")
+
+    def _control(self, state, snapshot: dict, dt=None) -> dict:
         """Return {zone: (cool_sp, heat_sp)} to write, or {} to leave the schedules alone."""
         if self.mode == "baseline":
             return {}  # the entire difference between the two runs lives on this line
@@ -134,9 +151,40 @@ class ControlLoop:
                 z: (23.0 if snapshot["zones"][z]["temp"] > 24.0 else 26.0, None)
                 for z in self.zones
             }
-        if self.mode == "ai" and self.decide is not None:
-            return self.decide(snapshot)
+        if self.mode == "ai":
+            # Publish state, let the agent decide on its cadence, then read back what it
+            # staged. The lock is never held across the agent call — see state.py.
+            shared_state.update_snapshot(snapshot)
+            if self.decide is not None and self._due(dt):
+                self.decisions += 1
+                t0 = time.perf_counter()
+                try:
+                    self.decide(snapshot)
+                except Exception as exc:  # noqa: BLE001
+                    # A failing agent must never stop the simulation (NFR robustness). The
+                    # previously staged setpoints stay in force; Phase 3 adds the explicit
+                    # safe-default fallback and consecutive-failure counting.
+                    self.decision_failures += 1
+                    if self.decision_failures <= 5:
+                        print(f"[agent error] {type(exc).__name__}: {exc}", flush=True)
+                self.decision_seconds += time.perf_counter() - t0
+            pending = shared_state.get_pending()
+            return {z: (v["cooling"], v["heating"]) for z, v in pending.items()}
         return {}
+
+    def _due(self, dt: datetime) -> bool:
+        """Supervisory cadence: the LLM re-decides every N simulated minutes, not every
+        timestep. Phase 0 measured why — the sim is free, so LLM latency is the whole budget.
+
+        Bucketed on absolute sim time, so it cannot double-fire at a day boundary.
+        """
+        if self.cadence_minutes <= 0:
+            return True
+        bucket = int(dt.timestamp()) // (self.cadence_minutes * 60)
+        if bucket == self._last_bucket:
+            return False
+        self._last_bucket = bucket
+        return True
 
     def on_timestep(self, state):
         """E+ calls this synchronously — the sim clock is stopped while we're in here.
@@ -158,8 +206,9 @@ class ControlLoop:
             # loads (Electricity:Building) are schedule-driven and identical in both runs, so
             # they dilute any facility-level percentage — report both, claim neither alone.
             hvac_j = meters["Electricity:HVAC"] + meters["Electricity:Plant"]
+            dt = self._stamp_dt(state)
             snapshot = {
-                "sim_time": self._stamp(state),
+                "sim_time": dt.strftime("%m-%d %H:%M"),
                 "outdoor_temp_c": round(ex.get_variable_value(state, h["oat"]), 3),
                 "facility_electricity_j": round(power_j, 1),
                 "hvac_electricity_j": round(hvac_j, 1),
@@ -172,11 +221,22 @@ class ControlLoop:
                 },
             }
 
-            for zone, (cool, heat) in self._control(state, snapshot).items():
-                if cool is not None:
-                    ex.set_actuator_value(state, h[f"{zone}/act_cool"], cool)
-                if heat is not None:
-                    ex.set_actuator_value(state, h[f"{zone}/act_heat"], heat)
+            # Final safety gate, applied on EVERY timestep rather than only when a decision is
+            # made. A setpoint staged at 05:00 is still in force at 06:00, when the occupied
+            # schedule raises the *heating* setpoint underneath it — if the two cross,
+            # EnergyPlus terminates with a fatal error. Only here, at write time, is the
+            # effective pair actually known, so this is the one place the guarantee can hold.
+            for zone, (cool, heat) in self._control(state, snapshot, dt).items():
+                z = snapshot["zones"][zone]
+                final = safety.clamp(
+                    cool, heat, current_cooling=z["cool_sp"], current_heating=z["heat_sp"]
+                )
+                if final.was_clamped and cool is not None:
+                    self.write_clamps += 1
+                if final.cooling is not None:
+                    ex.set_actuator_value(state, h[f"{zone}/act_cool"], final.cooling)
+                if final.heating is not None:
+                    ex.set_actuator_value(state, h[f"{zone}/act_heat"], final.heating)
 
             for zone, z in snapshot["zones"].items():
                 self.rows.append(
@@ -223,6 +283,13 @@ class ControlLoop:
             "callback_total_s": round(sum(self.timings), 3),
             "errors": self.errors,
             "actuator_route": self.actuator_route,
+            "agent_decisions": self.decisions,
+            "agent_failures": self.decision_failures,
+            "agent_total_s": round(self.decision_seconds, 2),
+            "write_time_clamps": self.write_clamps,
+            "agent_median_s": round(self.decision_seconds / self.decisions, 3)
+            if self.decisions
+            else 0.0,
         }
 
     def write_trace(self):
@@ -236,13 +303,22 @@ class ControlLoop:
         return path
 
 
-def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES) -> dict:
+def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES,
+        cadence_minutes: int = 60, log_to_db: bool = True) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
+    run_id = None
+    if log_to_db:
+        from ecoloop import db
+
+        run_id = db.start_run(mode, idf, epw)
+    shared_state.reset(run_id)
+
     api = load_api(eplus_path)
     state = api.state_manager.new_state()
-    loop = ControlLoop(api, mode, out, decide=decide, zones=zones)
+    loop = ControlLoop(api, mode, out, decide=decide, zones=zones,
+                       cadence_minutes=cadence_minutes)
 
     loop.request_variables(state)
     api.runtime.callback_end_zone_timestep_after_zone_reporting(state, loop.on_timestep)
@@ -258,4 +334,11 @@ def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES
     report["trace_csv"] = str(loop.write_trace())
     report["idf"] = idf
     report["weather"] = epw
+    report["run_id"] = run_id
+
+    if log_to_db and run_id is not None:
+        from ecoloop import db
+
+        db.log_timeseries(run_id, loop.rows)  # batched, not 3360 mid-callback inserts
+        db.end_run(run_id)
     return report

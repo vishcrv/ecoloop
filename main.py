@@ -31,6 +31,9 @@ def main():
     r = sub.add_parser("run", help="run a simulation")
     r.add_argument("--mode", choices=["baseline", "hardcoded", "ai"], default="baseline")
     r.add_argument("--out", default=None)
+    r.add_argument("--cadence", type=int, default=None,
+                   help="supervisory decision interval in simulated minutes "
+                        "(default: LLM_CADENCE_MINUTES, set from the Phase 0 timing run)")
 
     m = sub.add_parser("metrics", help="summarize a run directory")
     m.add_argument("run_dir")
@@ -59,6 +62,7 @@ def main():
         epw=require("WEATHER_FILE_PATH"),
         out_dir=out,
         mode=args.mode,
+        cadence_minutes=args.cadence or int(os.environ.get("LLM_CADENCE_MINUTES", 60)),
     )
     print(json.dumps(report, indent=2))
     Path(out, "run_report.json").write_text(json.dumps(report, indent=2))

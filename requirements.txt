@@ -1,3 +1,4 @@
 # pyenergyplus is NOT here — it ships inside the EnergyPlus install and is added to
 # sys.path at runtime from EPLUS_INSTALL_PATH.
 python-dotenv>=1.0
+mcp>=1.28

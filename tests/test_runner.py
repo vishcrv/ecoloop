@@ -24,8 +24,11 @@ BASELINE = ROOT / "runs" / "baseline"
 class FakeExchange:
     """Only the four calls _stamp uses."""
 
-    def __init__(self, month, day, hour, ts_num, per_hour=4):
-        self._v = (month, day, hour, ts_num, per_hour)
+    def __init__(self, month, day, hour, ts_num, per_hour=4, year=2013):
+        self._v = (month, day, hour, ts_num, per_hour, year)
+
+    def year(self, _):
+        return self._v[5]
 
     def month(self, _):
         return self._v[0]
@@ -54,8 +57,11 @@ def test_stamp():
     assert stamp(7, 1, 0, 3) == "07-01 00:45"
     # 4th timestep of hour 0 is the end of that hour -> 01:00, not 00:60
     assert stamp(7, 1, 0, 4) == "07-01 01:00"
-    # last timestep of the day wraps to 00:00 rather than 24:00
-    assert stamp(7, 1, 23, 4) == "07-01 00:00"
+    # The last timestep of the day is hour 24 and EnergyPlus still reports the old date for
+    # it. It must advance to the NEXT day's 00:00 — labelling it 07-01 00:00 puts the row out
+    # of order and makes the hourly cadence fire an extra time at every day boundary.
+    assert stamp(7, 1, 23, 4) == "07-02 00:00"
+    assert stamp(7, 31, 23, 4) == "08-01 00:00", "month rollover"
     print("stamp ok")
 
 
