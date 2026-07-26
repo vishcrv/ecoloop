@@ -180,4 +180,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl+C is how you stop a replay or a long run once you have seen enough. Python's
+        # default is a traceback, which reads as a crash on a demo recording. 130 is the
+        # conventional exit code for terminated-by-SIGINT.
+        print("\n  stopped.", flush=True)
+        raise SystemExit(130) from None
