@@ -1,0 +1,139 @@
+"""Checks for the EMS loop and the metrics that every savings claim rests on.
+
+Run: .venv/Scripts/python tests/test_runner.py   (after `main.py run --mode baseline`)
+
+Each of these guards a mistake already made once:
+  - ex.minutes() reports the HVAC sub-timestep, so the clock label came out as 09:65
+  - reading energy from a variable instead of a meter undercounted the total by ~55%
+  - the facility figure is repeated on all five zone rows, so summing every row 5x's it
+"""
+
+import csv
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ecoloop import metrics  # noqa: E402
+from ecoloop.runner import ControlLoop  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE = ROOT / "runs" / "baseline"
+
+
+class FakeExchange:
+    """Only the four calls _stamp uses."""
+
+    def __init__(self, month, day, hour, ts_num, per_hour=4):
+        self._v = (month, day, hour, ts_num, per_hour)
+
+    def month(self, _):
+        return self._v[0]
+
+    def day_of_month(self, _):
+        return self._v[1]
+
+    def hour(self, _):
+        return self._v[2]
+
+    def zone_time_step_number(self, _):
+        return self._v[3]
+
+    def num_time_steps_in_hour(self, _):
+        return self._v[4]
+
+
+def stamp(month, day, hour, ts_num):
+    loop = ControlLoop.__new__(ControlLoop)
+    loop.ex = FakeExchange(month, day, hour, ts_num)
+    return loop._stamp(None)
+
+
+def test_stamp():
+    assert stamp(7, 1, 0, 1) == "07-01 00:15"
+    assert stamp(7, 1, 0, 3) == "07-01 00:45"
+    # 4th timestep of hour 0 is the end of that hour -> 01:00, not 00:60
+    assert stamp(7, 1, 0, 4) == "07-01 01:00"
+    # last timestep of the day wraps to 00:00 rather than 24:00
+    assert stamp(7, 1, 23, 4) == "07-01 00:00"
+    print("stamp ok")
+
+
+def test_baseline_never_actuates():
+    """The whole savings claim depends on baseline differing from AI *only* in control
+    source. If baseline ever returned a setpoint to write, the comparison is meaningless."""
+    loop = ControlLoop.__new__(ControlLoop)
+    loop.mode, loop.zones, loop.decide = "baseline", ("SPACE1-1",), None
+    snap = {"zones": {"SPACE1-1": {"temp": 30.0, "occupants": 5}}}
+    assert loop._control(None, snap) == {}, "baseline mode proposed a setpoint write"
+    print("baseline mode ok: no actuation")
+
+
+def eplus_electricity_gj(run_dir: Path) -> float:
+    """Total electricity from EnergyPlus's own End Uses table."""
+    html = (run_dir / "eplustbl.htm").read_text(encoding="utf-8", errors="replace")
+    seg = html[html.find("End Uses") :][:6000]
+    total = 0.0
+    for row in re.findall(r"<tr>(.*?)</tr>", seg, re.S):
+        cells = [
+            re.sub("<[^>]+>", "", c).strip() for c in re.findall(r"<td.*?>(.*?)</td>", row, re.S)
+        ]
+        if len(cells) > 1 and cells[0] and cells[0] != "Total End Uses":
+            try:
+                total += float(cells[1])
+            except ValueError:
+                pass
+    return total
+
+
+def test_energy_reconciles():
+    """Summed meters must equal what EnergyPlus reports, or every savings percentage is
+    measured against a wrong denominator."""
+    if not (BASELINE / "trace.csv").exists():
+        print("skip: run `python main.py run --mode baseline --out runs/baseline` first")
+        return
+    summary = metrics.summarize(metrics.load_trace(BASELINE))
+    trace_gj = summary["total_kwh"] * 3.6e6 / 1e9
+    eplus_gj = eplus_electricity_gj(BASELINE)
+    err = abs(trace_gj - eplus_gj) / eplus_gj
+    assert err < 0.01, f"trace {trace_gj:.4f} GJ vs E+ {eplus_gj:.4f} GJ ({err:.2%} off)"
+    print(f"energy ok: {trace_gj:.4f} GJ vs E+ {eplus_gj:.4f} GJ ({err:.2%})")
+
+
+def test_facility_energy_not_multiplied_by_zone_count():
+    """trace.csv repeats the facility figure on every zone row. Summing all rows would
+    report 5x the building's actual consumption."""
+    if not (BASELINE / "trace.csv").exists():
+        return
+    with open(BASELINE / "trace.csv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    naive_kwh = sum(float(r["facility_electricity_j"]) for r in rows) / 3.6e6
+    correct_kwh = metrics.summarize(metrics.load_trace(BASELINE))["total_kwh"]
+    n_zones = len({r["zone"] for r in rows})
+    assert abs(naive_kwh / correct_kwh - n_zones) < 0.01, "row layout changed; recheck summarize()"
+    print(f"facility sum ok: {correct_kwh:.1f} kWh, not {naive_kwh:.1f} kWh")
+
+
+def test_baseline_shape_and_comfort():
+    if not (BASELINE / "trace.csv").exists():
+        return
+    s = metrics.summarize(metrics.load_trace(BASELINE))
+    assert s["timesteps"] == 7 * 24 * 4, f"expected 672 timesteps, got {s['timesteps']}"
+    assert len(s["zones"]) == 5
+    # The comfort band is only a legitimate yardstick if the baseline itself passes it —
+    # otherwise every AI violation is inherited, not caused.
+    assert s["comfort_violations"] == 0, "baseline breaches its own comfort band; band is wrong"
+    print(
+        f"baseline ok: {s['timesteps']} timesteps, {s['total_kwh']} kWh "
+        f"({s['hvac_kwh']} kWh HVAC = {s['hvac_share_pct']}%), "
+        f"occupied {s['occupied_temp_min_c']}-{s['occupied_temp_max_c']}C, 0 violations"
+    )
+
+
+if __name__ == "__main__":
+    test_stamp()
+    test_baseline_never_actuates()
+    test_baseline_shape_and_comfort()
+    test_facility_energy_not_multiplied_by_zone_count()
+    test_energy_reconciles()
+    print("all checks passed")

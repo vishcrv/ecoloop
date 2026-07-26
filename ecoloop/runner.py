@@ -1,17 +1,40 @@
-"""Phase 0 — live EnergyPlus EMS loop.
+"""Live EnergyPlus EMS loop.
 
-One sensor -> one hardcoded setpoint, over a multi-day run, with per-callback timing.
-The timing number this produces sets the LLM cadence for every later phase.
+Phase 0 proved the bridge (1 sensor -> 1 hardcoded setpoint, timed).
+Phase 1 generalises it to all five zones and adds the `baseline` mode that the whole savings
+claim rests on: identical IDF, identical weather, identical schedules, the *only* difference
+being that baseline never writes an actuator.
 
-No LLM, no MCP, no DB here on purpose: prove the bridge works before anything sits on it.
+Modes:
+  baseline  — read and log, never actuate. EnergyPlus's native schedules run the building.
+  hardcoded — Phase 0's dumb control law. Kept as a smoke test of the write path.
+  ai        — Phase 3. Setpoints come from `decide`, refreshed on a supervisory cadence.
 """
 
 import csv
-import os
 import statistics
 import sys
 import time
 from pathlib import Path
+
+ZONES = ("SPACE1-1", "SPACE2-1", "SPACE3-1", "SPACE4-1", "SPACE5-1")
+
+# Facility electricity, summed from its three constituent meters rather than read from
+# Electricity:Facility directly. Two reasons, both found the hard way in Phase 0:
+#   1. EnergyPlus 26.1.0 returns -1 for Electricity:Facility while all 117 other meters
+#      resolve — meter handles are 0-based list indices and Facility is index 0, colliding
+#      with the API's not-found sentinel.
+#   2. Reading the equivalent *variable* at the zone timestep undercounts by ~50%, because
+#      it reports per HVAC sub-timestep. Meters accumulate over the zone timestep; variables
+#      do not. eplusout.mtd confirms Facility == Building + HVAC + Plant for this IDF.
+POWER_METERS = ("Electricity:Building", "Electricity:HVAC", "Electricity:Plant")
+
+ZONE_VARS = {
+    "temp": "Zone Mean Air Temperature",
+    "occupants": "Zone People Occupant Count",
+    "cool_sp": "Zone Thermostat Cooling Setpoint Temperature",
+    "heat_sp": "Zone Thermostat Heating Setpoint Temperature",
+}
 
 
 def load_api(eplus_path: str):
@@ -23,83 +46,65 @@ def load_api(eplus_path: str):
     return EnergyPlusAPI()
 
 
-class Phase0Loop:
-    """Reads one zone's air temperature, writes one cooling setpoint, every timestep."""
+class ControlLoop:
+    """One callback per zone timestep: read every zone, optionally write setpoints, log."""
 
-    def __init__(self, api, zone: str, cool_schedule: str, out_dir: Path):
+    def __init__(self, api, mode: str, out_dir: Path, decide=None, zones=ZONES):
         self.api = api
         self.ex = api.exchange
-        self.zone = zone
-        self.cool_schedule = cool_schedule
+        self.mode = mode
         self.out_dir = out_dir
+        self.zones = zones
+        # decide(snapshot) -> {zone: (cool_sp, heat_sp)}; only consulted in `ai` mode.
+        self.decide = decide
 
         self.handles = None
-        self.probe: dict = {}
         self.actuator_route = None
         self.timings: list[float] = []
         self.rows: list[dict] = []
         self.errors = 0
 
-    # Facility electricity, summed from its three constituent meters rather than read from
-    # Electricity:Facility directly. Two reasons, both found the hard way in Phase 0:
-    #   1. EnergyPlus 26.1.0 returns -1 for Electricity:Facility while all 117 other meters
-    #      resolve — meter handles are 0-based list indices and Facility is index 0, colliding
-    #      with the API's not-found sentinel.
-    #   2. Reading the equivalent *variable* at the zone timestep undercounts by ~50%, because
-    #      it reports per HVAC sub-timestep. Meters accumulate over the zone timestep; variables
-    #      do not. eplusout.mtd confirms Facility == Building + HVAC + Plant for this IDF.
-    POWER_METERS = ("Electricity:Building", "Electricity:HVAC", "Electricity:Plant")
-
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
         are not computed at all unless explicitly requested."""
-        self.ex.request_variable(state, "Zone Mean Air Temperature", self.zone)
+        for zone in self.zones:
+            for var in ZONE_VARS.values():
+                self.ex.request_variable(state, var, zone)
         self.ex.request_variable(state, "Site Outdoor Air Drybulb Temperature", "Environment")
 
     def _resolve(self, state) -> bool:
         """Resolve handles once, after the data is ready. -1 means 'not found'.
 
-        Two actuator routes are probed deliberately:
-          - `Zone Temperature Control` is *per zone* — what later phases need, because all
-            five zones in this IDF share one Clg-SetP-Sch schedule.
-          - `Schedule:Compact` moves every zone at once — fine for Phase 0, a dead end after.
-        Probing both here means Phase 2 doesn't discover the difference the hard way.
+        Actuation goes through `Zone Temperature Control`, which is keyed per zone. The
+        `Schedule:Compact` route would move all five zones together, since they share one
+        Clg-SetP-Sch — proven in Phase 0, which is why it isn't used here.
         """
         ex = self.ex
         h = {
-            "temp": ex.get_variable_handle(state, "Zone Mean Air Temperature", self.zone),
             "oat": ex.get_variable_handle(
                 state, "Site Outdoor Air Drybulb Temperature", "Environment"
             ),
-            **{f"meter:{m}": ex.get_meter_handle(state, m) for m in self.POWER_METERS},
-            "cool_sp": ex.get_actuator_handle(
-                state, "Zone Temperature Control", "Cooling Setpoint", self.zone
-            ),
+            **{f"meter:{m}": ex.get_meter_handle(state, m) for m in POWER_METERS},
         }
-        self.probe = {
-            "per_zone_cooling": h["cool_sp"],
-            "per_zone_heating": ex.get_actuator_handle(
-                state, "Zone Temperature Control", "Heating Setpoint", self.zone
-            ),
-            "schedule_wide_cooling": ex.get_actuator_handle(
-                state, "Schedule:Compact", "Schedule Value", self.cool_schedule
-            ),
-        }
-        if h["cool_sp"] == -1:  # fall back to the building-wide schedule actuator
-            h["cool_sp"] = self.probe["schedule_wide_cooling"]
-            self.actuator_route = "schedule_wide"
-        else:
-            self.actuator_route = "per_zone"
+        for zone in self.zones:
+            for key, var in ZONE_VARS.items():
+                h[f"{zone}/{key}"] = ex.get_variable_handle(state, var, zone)
+            h[f"{zone}/act_cool"] = ex.get_actuator_handle(
+                state, "Zone Temperature Control", "Cooling Setpoint", zone
+            )
+            h[f"{zone}/act_heat"] = ex.get_actuator_handle(
+                state, "Zone Temperature Control", "Heating Setpoint", zone
+            )
+
         missing = [k for k, v in h.items() if v == -1]
         if missing:
-            print(f"[handles] not resolvable yet / wrong name: {missing}", flush=True)
-            if self.ex.api_data_fully_ready(state):
+            if ex.api_data_fully_ready(state):
                 # Data is ready and they still don't resolve -> the names are wrong, not early.
                 raise RuntimeError(f"handles never resolved: {missing}")
             return False
         self.handles = h
-        print(f"[handles] resolved {h}", flush=True)
-        print(f"[actuator probe] route={self.actuator_route} {self.probe}", flush=True)
+        self.actuator_route = "per_zone"
+        print(f"[handles] resolved {len(h)} handles for {len(self.zones)} zones", flush=True)
         return True
 
     def _stamp(self, state) -> str:
@@ -120,6 +125,19 @@ class Phase0Loop:
             f"{hour % 24:02d}:{minute:02d}"
         )
 
+    def _control(self, state, snapshot: dict) -> dict:
+        """Return {zone: (cool_sp, heat_sp)} to write, or {} to leave the schedules alone."""
+        if self.mode == "baseline":
+            return {}  # the entire difference between the two runs lives on this line
+        if self.mode == "hardcoded":
+            return {
+                z: (23.0 if snapshot["zones"][z]["temp"] > 24.0 else 26.0, None)
+                for z in self.zones
+            }
+        if self.mode == "ai" and self.decide is not None:
+            return self.decide(snapshot)
+        return {}
+
     def on_timestep(self, state):
         """E+ calls this synchronously — the sim clock is stopped while we're in here.
         Nothing may raise out of this function; an exception here kills the run."""
@@ -133,31 +151,57 @@ class Phase0Loop:
             if self.handles is None and not self._resolve(state):
                 return
 
-            temp = ex.get_variable_value(state, self.handles["temp"])
-            oat = ex.get_variable_value(state, self.handles["oat"])
-            power_j = sum(
-                ex.get_meter_value(state, self.handles[f"meter:{m}"]) for m in self.POWER_METERS
-            )
+            h = self.handles
+            meters = {m: ex.get_meter_value(state, h[f"meter:{m}"]) for m in POWER_METERS}
+            power_j = sum(meters.values())
+            # HVAC + Plant is the share this controller can actually move. Lights and plug
+            # loads (Electricity:Building) are schedule-driven and identical in both runs, so
+            # they dilute any facility-level percentage — report both, claim neither alone.
+            hvac_j = meters["Electricity:HVAC"] + meters["Electricity:Plant"]
+            snapshot = {
+                "sim_time": self._stamp(state),
+                "outdoor_temp_c": round(ex.get_variable_value(state, h["oat"]), 3),
+                "facility_electricity_j": round(power_j, 1),
+                "hvac_electricity_j": round(hvac_j, 1),
+                "zones": {
+                    z: {
+                        k: round(ex.get_variable_value(state, h[f"{z}/{k}"]), 3)
+                        for k in ZONE_VARS
+                    }
+                    for z in self.zones
+                },
+            }
 
-            # Phase 0 control law: deliberately dumb. Proves the write lands, nothing more.
-            setpoint = 23.0 if temp > 24.0 else 26.0
-            ex.set_actuator_value(state, self.handles["cool_sp"], setpoint)
+            for zone, (cool, heat) in self._control(state, snapshot).items():
+                if cool is not None:
+                    ex.set_actuator_value(state, h[f"{zone}/act_cool"], cool)
+                if heat is not None:
+                    ex.set_actuator_value(state, h[f"{zone}/act_heat"], heat)
 
-            stamp = self._stamp(state)
-            self.rows.append(
-                {
-                    "sim_time": stamp,
-                    "zone": self.zone,
-                    "zone_temp_c": round(temp, 3),
-                    "outdoor_temp_c": round(oat, 3),
-                    "cooling_setpoint_c": setpoint,
-                    "facility_electricity_j": round(power_j, 1),
-                }
-            )
-            if len(self.rows) % 4 == 0:  # hourly at 15-min timesteps
+            for zone, z in snapshot["zones"].items():
+                self.rows.append(
+                    {
+                        "sim_time": snapshot["sim_time"],
+                        "zone": zone,
+                        "zone_temp_c": z["temp"],
+                        "occupants": z["occupants"],
+                        "cooling_setpoint_c": z["cool_sp"],
+                        "heating_setpoint_c": z["heat_sp"],
+                        "outdoor_temp_c": snapshot["outdoor_temp_c"],
+                        # Facility-wide, repeated per zone row. Sum over ONE zone to get the
+                        # run total, never over all rows.
+                        "facility_electricity_j": snapshot["facility_electricity_j"],
+                        "hvac_electricity_j": snapshot["hvac_electricity_j"],
+                    }
+                )
+
+            self.ticks = getattr(self, "ticks", 0) + 1
+            if self.ticks % 4 == 0:  # hourly at 15-min timesteps
+                temps = " ".join(f"{z['temp']:5.1f}" for z in snapshot["zones"].values())
                 print(
-                    f"[{stamp}] {self.zone} temp={temp:6.2f}C oat={oat:6.2f}C "
-                    f"-> cooling_sp={setpoint:.1f}C  elec={power_j / 3.6e6:8.3f} kWh",
+                    f"[{snapshot['sim_time']}] temps {temps}  "
+                    f"oat={snapshot['outdoor_temp_c']:5.1f}C  "
+                    f"elec={power_j / 3.6e6:7.3f} kWh",
                     flush=True,
                 )
         except Exception as exc:  # noqa: BLE001 - must never propagate into EnergyPlus
@@ -169,22 +213,22 @@ class Phase0Loop:
 
     def report(self) -> dict:
         active = [t for t in self.timings if t > 0]
-        med = statistics.median(active) if active else 0.0
         return {
+            "mode": self.mode,
             "callbacks": len(self.timings),
-            "logged_timesteps": len(self.rows),
-            "callback_median_ms": round(med * 1000, 4),
+            "logged_timesteps": len(self.rows) // max(len(self.zones), 1),
+            "logged_rows": len(self.rows),
+            "callback_median_ms": round(statistics.median(active) * 1000, 4) if active else 0.0,
             "callback_max_ms": round(max(active) * 1000, 4) if active else 0.0,
             "callback_total_s": round(sum(self.timings), 3),
             "errors": self.errors,
             "actuator_route": self.actuator_route,
-            "actuator_probe": self.probe,
         }
 
     def write_trace(self):
         if not self.rows:
             return None
-        path = self.out_dir / "phase0_trace.csv"
+        path = self.out_dir / "trace.csv"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(self.rows[0]))
             w.writeheader()
@@ -192,13 +236,13 @@ class Phase0Loop:
         return path
 
 
-def run(eplus_path: str, idf: str, epw: str, out_dir: str, zone: str, cool_schedule: str) -> dict:
+def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     api = load_api(eplus_path)
     state = api.state_manager.new_state()
-    loop = Phase0Loop(api, zone, cool_schedule, out)
+    loop = ControlLoop(api, mode, out, decide=decide, zones=zones)
 
     loop.request_variables(state)
     api.runtime.callback_end_zone_timestep_after_zone_reporting(state, loop.on_timestep)
@@ -212,4 +256,6 @@ def run(eplus_path: str, idf: str, epw: str, out_dir: str, zone: str, cool_sched
     report["exit_code"] = exit_code
     report["wall_clock_s"] = round(wall, 2)
     report["trace_csv"] = str(loop.write_trace())
+    report["idf"] = idf
+    report["weather"] = epw
     return report

@@ -1,4 +1,9 @@
-"""Eco-Loop entry point. Phase 0: `python main.py phase0`."""
+"""Eco-Loop entry point.
+
+  python main.py run --mode baseline
+  python main.py run --mode hardcoded
+  python main.py metrics runs/baseline --against runs/baseline
+"""
 
 import argparse
 import json
@@ -12,7 +17,7 @@ load_dotenv()
 
 
 def require(name: str) -> str:
-    """Fail fast before EnergyPlus launches, not halfway through a 7-day run."""
+    """Fail fast before EnergyPlus launches, not halfway through a run."""
     val = os.environ.get(name)
     if not val:
         raise SystemExit(f"missing required env var: {name} (see .env.example)")
@@ -21,23 +26,42 @@ def require(name: str) -> str:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("command", choices=["phase0"])
-    p.add_argument("--out", default=None)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run", help="run a simulation")
+    r.add_argument("--mode", choices=["baseline", "hardcoded", "ai"], default="baseline")
+    r.add_argument("--out", default=None)
+
+    m = sub.add_parser("metrics", help="summarize a run directory")
+    m.add_argument("run_dir")
+    m.add_argument("--against")
+
     args = p.parse_args()
+
+    if args.command == "metrics":
+        from ecoloop import metrics
+
+        summary = metrics.summarize(metrics.load_trace(args.run_dir))
+        out = {"run": summary}
+        if args.against:
+            base = metrics.summarize(metrics.load_trace(args.against))
+            out = {"baseline": base, "run": summary,
+                   "comparison": metrics.compare(base, summary)}
+        print(json.dumps(out, indent=2))
+        return
 
     from ecoloop import runner
 
-    out = args.out or f"runs/phase0_{time.strftime('%Y%m%d_%H%M%S')}"
+    out = args.out or f"runs/{args.mode}_{time.strftime('%Y%m%d_%H%M%S')}"
     report = runner.run(
         eplus_path=require("EPLUS_INSTALL_PATH"),
         idf=require("IDF_PATH"),
         epw=require("WEATHER_FILE_PATH"),
         out_dir=out,
-        zone=os.environ.get("PHASE0_ZONE", "SPACE1-1"),
-        cool_schedule=require("COOL_SETPOINT_SCHEDULE"),
+        mode=args.mode,
     )
     print(json.dumps(report, indent=2))
-    Path(out, "phase0_report.json").write_text(json.dumps(report, indent=2))
+    Path(out, "run_report.json").write_text(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

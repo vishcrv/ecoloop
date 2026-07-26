@@ -9,14 +9,16 @@ Honeywell hackathon PoC. See `docs/implementation-plan.md` for the phase plan,
 
 ## Status
 
-Phase 0 (live EMS loop, 1 sensor → 1 hardcoded setpoint, multi-day, timed).
+Phase 1 — baseline locked in (920.23 kWh, 0 comfort violations), metrics harness verified.
+See `docs/architecture.md` for measured results.
 
 ## Quickstart
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 cp .env.example .env        # then set EPLUS_INSTALL_PATH
-.venv/Scripts/python main.py phase0
+.venv/Scripts/python main.py run --mode baseline --out runs/baseline
+.venv/Scripts/python main.py metrics runs/baseline
 ```
 
 EnergyPlus is not a pip package — install it (or unzip the release build) and point
