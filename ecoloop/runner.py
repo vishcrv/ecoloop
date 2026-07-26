@@ -34,9 +34,21 @@ class Phase0Loop:
         self.out_dir = out_dir
 
         self.handles = None
+        self.probe: dict = {}
+        self.actuator_route = None
         self.timings: list[float] = []
         self.rows: list[dict] = []
         self.errors = 0
+
+    # Facility electricity, summed from its three constituent meters rather than read from
+    # Electricity:Facility directly. Two reasons, both found the hard way in Phase 0:
+    #   1. EnergyPlus 26.1.0 returns -1 for Electricity:Facility while all 117 other meters
+    #      resolve — meter handles are 0-based list indices and Facility is index 0, colliding
+    #      with the API's not-found sentinel.
+    #   2. Reading the equivalent *variable* at the zone timestep undercounts by ~50%, because
+    #      it reports per HVAC sub-timestep. Meters accumulate over the zone timestep; variables
+    #      do not. eplusout.mtd confirms Facility == Building + HVAC + Plant for this IDF.
+    POWER_METERS = ("Electricity:Building", "Electricity:HVAC", "Electricity:Plant")
 
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
@@ -45,18 +57,39 @@ class Phase0Loop:
         self.ex.request_variable(state, "Site Outdoor Air Drybulb Temperature", "Environment")
 
     def _resolve(self, state) -> bool:
-        """Resolve handles once, after the data is ready. -1 means 'not found'."""
+        """Resolve handles once, after the data is ready. -1 means 'not found'.
+
+        Two actuator routes are probed deliberately:
+          - `Zone Temperature Control` is *per zone* — what later phases need, because all
+            five zones in this IDF share one Clg-SetP-Sch schedule.
+          - `Schedule:Compact` moves every zone at once — fine for Phase 0, a dead end after.
+        Probing both here means Phase 2 doesn't discover the difference the hard way.
+        """
         ex = self.ex
         h = {
             "temp": ex.get_variable_handle(state, "Zone Mean Air Temperature", self.zone),
             "oat": ex.get_variable_handle(
                 state, "Site Outdoor Air Drybulb Temperature", "Environment"
             ),
-            "power": ex.get_meter_handle(state, "Electricity:Facility"),
+            **{f"meter:{m}": ex.get_meter_handle(state, m) for m in self.POWER_METERS},
             "cool_sp": ex.get_actuator_handle(
+                state, "Zone Temperature Control", "Cooling Setpoint", self.zone
+            ),
+        }
+        self.probe = {
+            "per_zone_cooling": h["cool_sp"],
+            "per_zone_heating": ex.get_actuator_handle(
+                state, "Zone Temperature Control", "Heating Setpoint", self.zone
+            ),
+            "schedule_wide_cooling": ex.get_actuator_handle(
                 state, "Schedule:Compact", "Schedule Value", self.cool_schedule
             ),
         }
+        if h["cool_sp"] == -1:  # fall back to the building-wide schedule actuator
+            h["cool_sp"] = self.probe["schedule_wide_cooling"]
+            self.actuator_route = "schedule_wide"
+        else:
+            self.actuator_route = "per_zone"
         missing = [k for k, v in h.items() if v == -1]
         if missing:
             print(f"[handles] not resolvable yet / wrong name: {missing}", flush=True)
@@ -66,7 +99,26 @@ class Phase0Loop:
             return False
         self.handles = h
         print(f"[handles] resolved {h}", flush=True)
+        print(f"[actuator probe] route={self.actuator_route} {self.probe}", flush=True)
         return True
+
+    def _stamp(self, state) -> str:
+        """Sim-clock label for the *end* of the current zone timestep.
+
+        Deliberately not built from `ex.minutes()`: that reflects the HVAC system sub-timestep,
+        which varies with convergence and produces nonsense like 09:65. The zone timestep index
+        is stable, so derive minutes from it instead.
+        """
+        ex = self.ex
+        per_hour = ex.num_time_steps_in_hour(state)
+        minute = int(round(ex.zone_time_step_number(state) * 60 / per_hour))
+        hour = int(ex.hour(state))
+        if minute >= 60:  # end-of-hour tick belongs to the next hour's :00
+            hour, minute = hour + 1, 0
+        return (
+            f"{int(ex.month(state)):02d}-{int(ex.day_of_month(state)):02d} "
+            f"{hour % 24:02d}:{minute:02d}"
+        )
 
     def on_timestep(self, state):
         """E+ calls this synchronously — the sim clock is stopped while we're in here.
@@ -83,16 +135,15 @@ class Phase0Loop:
 
             temp = ex.get_variable_value(state, self.handles["temp"])
             oat = ex.get_variable_value(state, self.handles["oat"])
-            power_j = ex.get_meter_value(state, self.handles["power"])
+            power_j = sum(
+                ex.get_meter_value(state, self.handles[f"meter:{m}"]) for m in self.POWER_METERS
+            )
 
             # Phase 0 control law: deliberately dumb. Proves the write lands, nothing more.
             setpoint = 23.0 if temp > 24.0 else 26.0
             ex.set_actuator_value(state, self.handles["cool_sp"], setpoint)
 
-            stamp = (
-                f"{int(ex.month(state)):02d}-{int(ex.day_of_month(state)):02d} "
-                f"{int(ex.hour(state)):02d}:{int(ex.minutes(state)):02d}"
-            )
+            stamp = self._stamp(state)
             self.rows.append(
                 {
                     "sim_time": stamp,
@@ -126,6 +177,8 @@ class Phase0Loop:
             "callback_max_ms": round(max(active) * 1000, 4) if active else 0.0,
             "callback_total_s": round(sum(self.timings), 3),
             "errors": self.errors,
+            "actuator_route": self.actuator_route,
+            "actuator_probe": self.probe,
         }
 
     def write_trace(self):

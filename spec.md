@@ -2,20 +2,20 @@
 
 ## Project: Eco-Loop Building Agents ("Eco-Loop")
 
-> Living spec reflecting the **current, implemented** system as of 2026-07-26. This is a
-> **Day-0 planning spec** — no code has been written yet, so every section below is marked
-> **[PLANNED — NOT BUILT]**. Update this file as each tier from `requirements.md` actually
-> lands; sections should flip from planned to real incrementally, not all at once.
+> Living spec reflecting the **current, implemented** system as of 2026-07-26.
+> **Phase 0 is built and verified** (live EMS loop, 1 sensor → 1 hardcoded setpoint, 7-day run,
+> timed — see `docs/architecture.md`). Everything else remains **[PLANNED — NOT BUILT]** and
+> flips as each phase of `docs/implementation-plan.md` lands.
 
 ---
 
 ## Stack (actual)
 
-**[PLANNED — NOT BUILT]** — nothing installed or scaffolded yet.
+**Simulation bridge is real and verified; everything above it is still planned.** The
+`eppy`/BCVTB fallback is no longer needed — the real-time EMS API works.
 
 ```
-Simulation  : EnergyPlus, driven via pyenergyplus real-time EMS API
-              (fallback: eppy / BCVTB if the real-time API proves too fragile in Tier 0)
+Simulation  : EnergyPlus 26.1.0, driven via the pyenergyplus real-time EMS API  [BUILT]
 Protocol    : MCP server via official `mcp` Python SDK (FastMCP)
 LLM         : Hosted OSS model w/ function-calling — Llama 3.1 / Qwen2.5 via Groq or Together
               (primary); Ollama-local as fallback for no-internet demo safety
