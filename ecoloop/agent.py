@@ -38,35 +38,38 @@ except ImportError:
 from ecoloop import safety, state
 from ecoloop.config import CADENCE_MINUTES, comfort_band, setpoint_bounds
 
-SYSTEM_PROMPT = """You are the supervisory controller for a five-zone office building, running \
-against a live EnergyPlus simulation. You are called once per simulated hour and set thermostat \
-setpoints that stay in force until your next call.
+SYSTEM_PROMPT = """You are the supervisory controller for a five-zone office building running \
+in a live EnergyPlus simulation. You are called once per simulated hour. The setpoints you send \
+stay in force until your next call.
 
-Objectives, in priority order:
-1. Keep occupied zones inside the comfort band. An empty zone has no comfort requirement.
-2. Minimise HVAC electricity. Lights and plug loads are fixed and not yours to control.
-3. Prefer shifting load away from hot afternoon hours when you can do it without cost.
+HOW SETPOINTS MOVE ENERGY. This is the whole job, so get the direction right:
+- RAISING the cooling setpoint SAVES energy. The chiller runs less.
+- LOWERING the cooling setpoint COSTS energy. Never lower a cooling setpoint "to save energy" \
+or "to reduce consumption". That is backwards and it is the most expensive mistake you can make.
+- The only reason to lower a cooling setpoint is comfort: the zone is above the band now, or it \
+will be soon and you are deliberately pre-cooling.
+- This is a July cooling week. Heating barely runs. Leave heating alone unless a zone is \
+actually below the comfort floor.
 
-How this building behaves:
-- Occupied hours are roughly 06:00-20:00 on weekdays. Occupancy is in the state payload; trust \
-it over the clock.
-- The building has real thermal mass. Cooling a zone before arrivals costs less than cooling it \
-during a hot afternoon, and the effect persists for a few hours.
-- Setpoints you do not send stay as the building's own schedule left them.
-- A wide band when nobody is present is free money. A wide band during occupied hours trades \
-comfort for energy, so widen deliberately, not reflexively.
+Priorities:
+1. Occupied zones stay inside the comfort band. An empty zone has no comfort requirement, so \
+park it at the top of the cooling envelope.
+2. Minimise HVAC electricity, which means holding the cooling setpoint as HIGH as comfort allows.
+3. Shift load off the hot afternoon where it is free to do so. Pre-cooling one to three hours \
+before people arrive uses cooler outside air; pre-cooling in the middle of the night is waste.
 
-Hard rules:
-- Every set_setpoint call needs a one-line `reason` stating why, in plain language. A call \
-without one is rejected.
-- Your proposals pass a deterministic validator before reaching the building. If the result says \
-was_clamped, you proposed outside the safe envelope: correct it next time rather than repeating \
-it.
-- Do not set a cooling setpoint below the envelope minimum to "cool faster". It will be clamped \
-and it wastes energy.
+Occupancy is in the state payload. Trust it over the clock.
 
-Call set_setpoint for each zone that should change. If nothing should change, say so in one \
-sentence and call nothing."""
+Rules:
+- Do not reverse yourself. Your previous setpoint for each zone is shown as `you_set`. If you \
+set 25.0 last hour and nothing has changed, keep 25.0 and call nothing. Oscillating between \
+setpoints burns energy and comfort at the same time.
+- Only call set_setpoint for zones you are actually changing. Leave the others alone.
+- Every call needs a one-line `reason` citing that zone's own numbers, its temperature and its \
+occupancy. The same sentence pasted across five zones is not a reason. A call without one is \
+rejected outright.
+- Your proposals pass a deterministic validator before reaching the building. If a result says \
+was_clamped, you went outside the safe envelope: correct it, do not repeat it."""
 
 
 class LLMError(RuntimeError):
@@ -276,15 +279,20 @@ def call_ollama(system: str, user: str, tools: list[dict], model: str, timeout: 
 # --------------------------------------------------------------------------------------------
 # Prompt payload
 # --------------------------------------------------------------------------------------------
-def render_state(snapshot: dict) -> str:
+def render_state(snapshot: dict, last_sent: dict | None = None) -> str:
     """Compact rendering of the snapshot.
 
     This string is sent 169 times per run, so it is a table rather than JSON: floats to one
     decimal, no repeated keys, no punctuation the model has to parse past. The full structured
     payload is still available to the model through the get_state tool if it wants it.
+
+    `last_sent` is what this agent asked for on its previous turn. Each call is otherwise
+    stateless, and a controller that cannot see its own last move oscillates: the first live
+    run reversed direction six times in six simulated hours, each reversal confidently argued.
     """
     band = comfort_band()
     bounds = setpoint_bounds()
+    last_sent = last_sent or {}
     lines = [
         f"sim time: {snapshot.get('sim_time')}   outdoor: "
         f"{snapshot.get('outdoor_temp_c', 0):.1f} C",
@@ -293,12 +301,15 @@ def render_state(snapshot: dict) -> str:
         f"building schedule right now: cooling {snapshot.get('schedule_cooling_c')} C, "
         f"heating {snapshot.get('schedule_heating_c')} C",
         "",
-        "zone       temp  occupants  cooling_sp  heating_sp",
+        "zone       temp  occupants  cooling_sp  heating_sp  you_set",
     ]
     for z, d in snapshot.get("zones", {}).items():
+        prev = last_sent.get(z)
+        prev_txt = "-" if not prev else "/".join(
+            "-" if v is None else f"{v:.1f}" for v in prev)
         lines.append(
             f"{z:<10} {d['temp']:5.1f} {d['occupants']:10.0f} {d['cool_sp']:11.1f} "
-            f"{d['heat_sp']:11.1f}"
+            f"{d['heat_sp']:11.1f}  {prev_txt}"
         )
     lines += [
         "",
@@ -313,6 +324,18 @@ def render_state(snapshot: dict) -> str:
 
 
 # --------------------------------------------------------------------------------------------
+def _direction(prev: tuple, now: tuple, deadband: float = 0.4) -> int:
+    """Which way the cooling setpoint just moved: +1 up, -1 down, 0 no meaningful move.
+
+    Only cooling is considered; in this weather it is the setpoint that moves energy. Moves
+    below the deadband are drift rather than a decision.
+    """
+    a, b = prev[0], now[0]
+    if a is None or b is None or abs(b - a) < deadband:
+        return 0
+    return 1 if b > a else -1
+
+
 class Agent:
     """Called by the control loop on the supervisory cadence.
 
@@ -341,6 +364,10 @@ class Agent:
         self.degraded = False
         self.latencies: list[float] = []
         self.last_text = ""
+        # {zone: (cooling, heating)} last asked for, fed back into the next prompt.
+        self.last_sent: dict = {}
+        self._last_dir: dict = {}
+        self.reversals = 0
 
         if self.provider in ("gemini", "openai", "groq", "together") and not self.api_key:
             raise SystemExit(
@@ -382,7 +409,7 @@ class Agent:
             # worth more than a run that keeps stalling on timeouts.
             return
 
-        user = render_state(snapshot)
+        user = render_state(snapshot, self.last_sent)
         t0 = time.perf_counter()
         try:
             result = self._invoke(user)
@@ -422,6 +449,17 @@ class Agent:
             out = self.client.call("set_setpoint", args)
             if not out.get("error"):
                 applied += 1
+                zone = args.get("zone")
+                prev = self.last_sent.get(zone, (None, None))
+                self.last_sent[zone] = (out.get("cooling"), out.get("heating"))
+                # Count reversals rather than forbid them. One can be correct; a run full of
+                # them is the oscillation the first live run showed, six in six simulated
+                # hours. Counting makes it a number in the report instead of a log to read.
+                moved = _direction(prev, self.last_sent[zone])
+                if moved and self._last_dir.get(zone, 0) == -moved:
+                    self.reversals += 1
+                if moved:
+                    self._last_dir[zone] = moved
 
         if applied:
             self.consecutive_failures = 0
@@ -454,6 +492,7 @@ class Agent:
             "model": self.model,
             "llm_calls": self.calls,
             "llm_failures": self.failures,
+            "setpoint_reversals": self.reversals,
             "degraded_to_rule_based": self.degraded,
             "llm_median_s": round(lat[len(lat) // 2], 3) if lat else 0.0,
             "llm_max_s": round(lat[-1], 3) if lat else 0.0,

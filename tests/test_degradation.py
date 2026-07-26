@@ -119,8 +119,51 @@ def test_prompt_payload_is_compact(client):
     assert "SPACE1-1" in text and "24.2" in text
     assert "21.0-25.0" in text, text  # the comfort band the model is judged against
     # 169 of these per run, so an unbounded blob is a real cost, not a style opinion.
-    assert len(text) < 1200, len(text)
+    assert len(text) < 1400, len(text)
     print(f"prompt payload ok: {len(text)} chars, {len(text.splitlines())} lines")
+
+
+def test_prompt_states_which_direction_saves_energy():
+    """The first live run lowered cooling setpoints to 22.5 with the reason "to reduce energy
+    consumption", which is backwards. The prompt had never said which way saves."""
+    p = agent_mod.SYSTEM_PROMPT.lower()
+    assert "raising the cooling setpoint saves energy" in p
+    assert "lowering the cooling setpoint costs energy" in p
+    assert "you_set" in p, "the no-reversal rule must name the column it refers to"
+    print("prompt ok: the direction that saves energy is stated, not implied")
+
+
+def test_previous_setpoint_is_shown_to_the_model():
+    """Each call is stateless, so without this the model cannot see it is undoing itself."""
+    plain = agent_mod.render_state(SNAPSHOT)
+    assert "you_set" in plain
+    assert "\nSPACE1-1" in plain or "SPACE1-1" in plain
+    with_history = agent_mod.render_state(SNAPSHOT, {"SPACE1-1": (25.0, None)})
+    line = next(l for l in with_history.splitlines() if l.startswith("SPACE1-1"))
+    assert "25.0/-" in line, line
+    # A zone never touched shows a dash, not a stale or invented number.
+    other = next(l for l in with_history.splitlines() if l.startswith("SPACE2-1"))
+    assert other.rstrip().endswith("-"), other
+    print(f"history ok: {line.strip()}")
+
+
+def test_reversal_counting():
+    """A reversal is a direction change, not any change. Counting every change would make
+    the number meaningless, which is the trap the first version of this fell into."""
+    d = agent_mod._direction
+    assert d((23.0, None), (25.0, None)) == 1
+    assert d((25.0, None), (23.0, None)) == -1
+    assert d((25.0, None), (25.2, None)) == 0, "drift below the deadband is not a move"
+    assert d((None, None), (25.0, None)) == 0, "the first setpoint reverses nothing"
+
+    calls = [22.5, 25.0, 22.5, 25.0]  # the oscillation seen live: up, down, up
+    a = _fresh_agent(client, lambda _u: None)
+    for c in calls:
+        a._invoke = lambda _u, c=c: {"text": "", "tool_calls": [{"name": "set_setpoint", "args": {
+            "zone": "SPACE1-1", "cooling": c, "reason": f"zone at 24.2 C, occupied, set {c}"}}]}
+        a.decide(SNAPSHOT)
+    assert a.reversals == 2, a.reversals  # up->down and down->up; the first move is neither
+    print(f"reversal counting ok: {calls} -> {a.reversals} reversals")
 
 
 # ---------------------------------------------------------------------------------------
@@ -267,6 +310,9 @@ if __name__ == "__main__":
         test_gemini_tool_shape(client)
         test_retry_delay_reads_every_provider()
         test_prompt_payload_is_compact(client)
+        test_prompt_states_which_direction_saves_energy()
+        test_previous_setpoint_is_shown_to_the_model()
+        test_reversal_counting()
         test_provider_raises(client)
         test_provider_hangs(client)
         test_garbage_response(client)
