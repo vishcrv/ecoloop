@@ -66,6 +66,10 @@ def main():
     )
     print(json.dumps(report, indent=2))
     Path(out, "run_report.json").write_text(json.dumps(report, indent=2))
+    if report.get("failed"):
+        # Never exit 0 on a run that produced no usable data. A silent empty run is worse
+        # than a crash, because the next step happily computes metrics over nothing.
+        raise SystemExit(f"run failed: {report.get('failure_reason')}")
 
 
 if __name__ == "__main__":

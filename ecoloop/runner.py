@@ -49,6 +49,10 @@ ZONE_VARS = {
 SCHEDULE_COOL = os.environ.get("COOL_SETPOINT_SCHEDULE", "Clg-SetP-Sch")
 SCHEDULE_HEAT = os.environ.get("HEAT_SETPOINT_SCHEDULE", "Htg-SetP-Sch")
 
+# Fixed reference point for cadence bucketing. Any constant would do; what matters is that it
+# is not the local-time epoch, so the result does not move with the host's UTC offset.
+_EPOCH = datetime(1970, 1, 1)
+
 
 def load_api(eplus_path: str):
     """pyenergyplus ships with the EnergyPlus binary, not PyPI — put it on sys.path."""
@@ -87,6 +91,7 @@ class ControlLoop:
         self.overrides = 0
         self.releases = 0
         self.ticks = 0
+        self.failure_reason = None
 
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
@@ -127,8 +132,15 @@ class ControlLoop:
         missing = [k for k, v in h.items() if v == -1]
         if missing:
             if ex.api_data_fully_ready(state):
-                # Data is ready and they still don't resolve -> the names are wrong, not early.
-                raise RuntimeError(f"handles never resolved: {missing}")
+                # Data is ready and they still don't resolve, so the names are wrong rather
+                # than early. Retrying a wrong name 672 times produces noise, not resilience,
+                # and used to leave the run reporting exit code 0 with an empty trace.
+                self.failure_reason = (
+                    f"handles never resolved (check IDF zone/schedule names): {missing}"
+                )
+                print(f"[fatal] {self.failure_reason}", flush=True)
+                self.api.runtime.issue_severe(state, f"Eco-Loop: {self.failure_reason}")
+                self.api.runtime.stop_simulation(state)
             return False
         self.handles = h
         self.actuator_route = "per_zone"
@@ -192,11 +204,16 @@ class ControlLoop:
         """Supervisory cadence: the LLM re-decides every N simulated minutes, not every
         timestep. Phase 0 measured why — the sim is free, so LLM latency is the whole budget.
 
-        Bucketed on absolute sim time, so it cannot double-fire at a day boundary.
+        Bucketed on elapsed simulated time from a fixed epoch. Two things this must not do:
+        double-fire at a day boundary, and depend on where the machine is. `dt.timestamp()`
+        does the latter, because a naive datetime is interpreted as local time — on a host at
+        UTC+05:30 the hourly buckets broke at :30 past the hour, so decisions landed half an
+        hour late and a policy written for 04:00-06:00 actually ran 04:30-06:30. The sim clock
+        is a simulated wall clock with no real timezone, so it must never be routed through one.
         """
         if self.cadence_minutes <= 0:
             return True
-        bucket = int(dt.timestamp()) // (self.cadence_minutes * 60)
+        bucket = int((dt - _EPOCH).total_seconds()) // (self.cadence_minutes * 60)
         if bucket == self._last_bucket:
             return False
         self._last_bucket = bucket
@@ -212,6 +229,8 @@ class ControlLoop:
                 return
             if ex.warmup_flag(state):
                 return  # warmup timesteps are not real simulated time
+            if self.failure_reason is not None:
+                return  # already fatal; stop_simulation was requested
             if self.handles is None and not self._resolve(state):
                 return
 
@@ -320,6 +339,8 @@ class ControlLoop:
             "callback_max_ms": round(max(active) * 1000, 4) if active else 0.0,
             "callback_total_s": round(sum(self.timings), 3),
             "errors": self.errors,
+            "failed": self.failure_reason is not None,
+            "failure_reason": self.failure_reason,
             "actuator_route": self.actuator_route,
             "agent_decisions": self.decisions,
             "agent_failures": self.decision_failures,
@@ -375,6 +396,16 @@ def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES
     report["idf"] = idf
     report["weather"] = epw
     report["run_id"] = run_id
+
+    # A run that logged nothing is a failed run, whatever EnergyPlus's exit code says.
+    # EnergyPlus can complete happily while our callback never resolved a single handle.
+    if not loop.rows and not report["failed"]:
+        report["failed"] = True
+        report["failure_reason"] = (
+            "no timesteps were logged; the callback never produced data"
+        )
+    if report["failed"]:
+        print(f"[run failed] {report['failure_reason']}", flush=True)
 
     if log_to_db and run_id is not None:
         from ecoloop import db

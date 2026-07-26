@@ -175,13 +175,13 @@ every timestep rather than only at decision time:
 | Strategy | Facility | HVAC | Violations | Degree-hours |
 |---|---|---|---|---|
 | Occupied cooling → 25.0 °C | +3.24% | +12.74% | 0 | 0.00 |
-| Occupied cooling → 24.5 °C | +1.85% | +7.28% | 0 | 0.00 |
-| → 25.0 °C + precool 04:00–06:00 | +3.29% | +12.93% | 0 | 0.00 |
+| Occupied cooling → 24.5 °C | +1.85% | +7.30% | 0 | 0.00 |
+| → 25.0 °C + precool 04:00–06:00 | +3.26% | +12.82% | 0 | 0.00 |
 | Phase-0 bang-bang (`--mode hardcoded`) | −0.17% | −0.66% | 0 | 0.00 |
 
 Two things follow, and the second one is uncomfortable.
 
-~3.3% facility / ~12.9% HVAC is the ceiling for pure setpoint control on this model and weather
+~3.3% facility / ~12.8% HVAC is the ceiling for pure setpoint control on this model and weather
 week. Energy savings barely moved between the two builds.
 
 Comfort compliance did move, from 6 violations to 0 across every policy including the
@@ -289,7 +289,7 @@ callback.
 | Full 7-day run driven entirely through MCP tool calls | pass |
 | 169 decisions → 845 audit rows, 3360 timeseries rows | pass |
 | 0 callback errors, 0 agent failures, exit code 0 | pass |
-| Scripted controller result | **+3.24% facility / +12.76% HVAC, 0 comfort violations** |
+| Scripted controller result | **+3.24% facility / +12.74% HVAC, 0 comfort violations** |
 
 That last row is the plumbing working, not intelligence — the controller is six lines of
 if/else. It is the bar Phase 3's LLM has to justify itself against.

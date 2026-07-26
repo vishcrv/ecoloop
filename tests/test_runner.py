@@ -9,6 +9,7 @@ Each of these guards a mistake already made once:
 """
 
 import csv
+from datetime import datetime
 import re
 import sys
 from pathlib import Path
@@ -136,6 +137,81 @@ def test_baseline_shape_and_comfort():
     )
 
 
+def test_cadence_is_timezone_independent():
+    """The sim clock is a simulated wall clock with no real timezone, so bucketing must never
+    route it through local time. `dt.timestamp()` did, which on a UTC+05:30 host fired every
+    hourly decision at :30 past the hour, half an hour after the policy intended.
+    """
+    import os
+    import time as _time
+    from datetime import timedelta
+
+    def fire_times(cadence=60):
+        loop = ControlLoop.__new__(ControlLoop)
+        loop.cadence_minutes, loop._last_bucket = cadence, None
+        t, out = datetime(2013, 7, 1, 0, 15), []
+        for _ in range(96):  # one simulated day at 15-minute steps
+            if loop._due(t):
+                out.append(t.strftime("%H:%M"))
+            t += timedelta(minutes=15)
+        return out
+
+    baseline_tz = fire_times()
+    # Every decision after the first must land exactly on a cadence boundary.
+    offenders = [f for f in baseline_tz[1:] if int(f.split(":")[1]) % 60 != 0]
+    assert not offenders, f"decisions off the hour: {offenders}"
+
+    # And the result must not move when the host timezone does.
+    original = os.environ.get("TZ")
+    results = {}
+    for tz in ("UTC", "Asia/Kolkata", "America/Denver"):
+        os.environ["TZ"] = tz
+        if hasattr(_time, "tzset"):
+            _time.tzset()
+        results[tz] = fire_times()
+    if original is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = original
+    if hasattr(_time, "tzset"):
+        _time.tzset()
+
+    assert len(set(map(tuple, results.values()))) == 1, (
+        f"fire times differ by timezone: { {k: v[:4] for k, v in results.items()} }"
+    )
+    print(f"cadence ok: {len(baseline_tz)} decisions/day, on the hour, identical across "
+          f"{', '.join(results)}")
+
+
+def test_bad_handle_fails_loudly():
+    """A wrong zone or schedule name used to produce exit code 0 with an empty trace, so a
+    typo looked like a clean run. It must now report failure."""
+    import os
+    import shutil
+
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env")
+    if not os.environ.get("EPLUS_INSTALL_PATH"):
+        print("skip bad-handle test: EPLUS_INSTALL_PATH not set")
+        return
+
+    from ecoloop import runner
+
+    out = ROOT / "runs" / "_test_badhandle"
+    shutil.rmtree(out, ignore_errors=True)
+    rep = runner.run(os.environ["EPLUS_INSTALL_PATH"], "models/base.idf", "models/weather.epw",
+                     str(out), mode="baseline", zones=("NO-SUCH-ZONE",), log_to_db=False)
+    assert rep["failed"] is True, rep
+    assert "NO-SUCH-ZONE" in rep["failure_reason"], rep["failure_reason"]
+    assert rep["logged_rows"] == 0
+    # And it must give up rather than retry the same wrong name for every timestep.
+    assert rep["errors"] == 0, f"still retrying: {rep['errors']} errors"
+    print(f"bad handle ok: failed={rep['failed']}, gave up after "
+          f"{rep['callbacks']} callbacks instead of 672 retries")
+    shutil.rmtree(out, ignore_errors=True)
+
+
 def test_actuators_are_released_not_latched():
     """Regression for the worst bug found so far.
 
@@ -212,5 +288,7 @@ if __name__ == "__main__":
     test_facility_energy_not_multiplied_by_zone_count()
     test_energy_reconciles()
     test_baseline_setpoints_match_the_schedule_exactly()
+    test_cadence_is_timezone_independent()
+    test_bad_handle_fails_loudly()
     test_actuators_are_released_not_latched()
     print("all checks passed")

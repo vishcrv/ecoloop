@@ -13,9 +13,9 @@ listed so they are not rediscovered later.
 | # | Finding | Severity | Effect if shipped |
 |---|---|---|---|
 | 1 | Actuator latch destroys the overnight setback | P0 | FIXED. Correctness: a schedule is overridden indefinitely. +3.2% HVAC in a January week, negligible in July |
-| 2 | Decision cadence depends on host timezone | P0 | Non-reproducible; decisions fire at :30 not :00 |
+| 2 | Decision cadence depends on host timezone | P0 | FIXED. Was non-reproducible; decisions fired at :30 not :00 |
 | 3 | Audit trail records the staged value, not the written one | P0 | FR-3 log disagrees with the building |
-| 4 | Handle-resolution failure reports success | P0 | Empty run exits 0; silent data loss |
+| 4 | Handle-resolution failure reports success | P0 | FIXED. Was exit 0 with zero rows |
 | 5 | Comfort band defined in three places, env vars read by nobody | P1 | Config changes silently ignored |
 | 6 | `action_source` is always `llm` | P1 | Cannot distinguish LLM from fallback in the log |
 | 7 | `energy_delta` / `comfort_delta` never populated | P1 | Spec'd FR-3 columns are always NULL |
@@ -156,7 +156,7 @@ update the tables in README.md and docs/architecture.md with the corrected numbe
 
 ---
 
-## P0-2. Decision cadence depends on the host timezone
+## P0-2. Decision cadence depends on the host timezone  [FIXED]
 
 ### Evidence
 
@@ -176,6 +176,17 @@ aligned to the hour? False
 Decisions fire at half past every hour. A precool policy written for 04:00 to 06:00 actually runs
 04:30 to 06:30. On a UTC machine the same code fires on the hour, so results are not reproducible
 across machines, which matters for a submission judged partly on reproducibility.
+
+### Resolution
+
+Fixed. `_due()` now buckets on elapsed seconds from a fixed `_EPOCH = datetime(1970, 1, 1)`
+rather than through `dt.timestamp()`. Guarded by `test_cadence_is_timezone_independent`, which
+asserts every decision after the first lands on a cadence boundary and that the fire times are
+identical under UTC, Asia/Kolkata and America/Denver.
+
+The decision count is unchanged at 169, confirming this was an alignment bug rather than a
+throughput one. The precool policy now runs 04:00-06:00 as written instead of 04:30-06:30,
+which moved its measured result from +3.29% to +3.26% facility.
 
 ### Investigation prompt
 
@@ -288,7 +299,7 @@ explaining it. Today no row records that change.
 
 ---
 
-## P0-4. A handle-resolution failure reports success
+## P0-4. A handle-resolution failure reports success  [FIXED]
 
 ### Evidence
 
@@ -303,6 +314,14 @@ B) bad zone -> exit_code: 0  errors: 672  rows: 0  trace: None
 `handles` stays `None`, and the same failure repeats every timestep. Only the first five print.
 EnergyPlus completes normally, the process exits 0, and the run produces no data. A typo in a
 zone name or a schedule rename in the IDF yields a clean-looking run with an empty trace.
+
+### Resolution
+
+Fixed. On a permanent failure the loop records a `failure_reason`, calls `issue_severe` so the
+message lands in the `.err` file, calls `stop_simulation`, and stops retrying. `runner.run()`
+returns `failed: True` with the reason, and `main.py` exits non-zero. A separate guard catches
+the general case: a run that logged zero rows is a failed run whatever EnergyPlus's exit code
+says. Guarded by `test_bad_handle_fails_loudly`.
 
 ### Investigation prompt
 

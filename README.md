@@ -194,12 +194,12 @@ even available on this model. All figures below are from the current build.
 | Strategy | Facility | HVAC | Violations | Degree-hours |
 |---|---|---|---|---|
 | Occupied cooling to 25.0 °C | +3.24% | +12.74% | 0 | 0.00 |
-| Occupied cooling to 24.5 °C | +1.85% | +7.28% | 0 | 0.00 |
-| 25.0 °C plus precool 04:00 to 06:00 | +3.29% | +12.93% | 0 | 0.00 |
-| Scripted controller through MCP | +3.24% | +12.76% | 0 | 0.00 |
+| Occupied cooling to 24.5 °C | +1.85% | +7.30% | 0 | 0.00 |
+| 25.0 °C plus precool 04:00 to 06:00 | +3.26% | +12.82% | 0 | 0.00 |
+| Scripted controller through MCP | +3.24% | +12.74% | 0 | 0.00 |
 | Phase 0 bang-bang law | −0.17% | −0.66% | 0 | 0.00 |
 
-About 3.3% facility and 12.9% HVAC is roughly the ceiling for pure setpoint control on this
+About 3.3% facility and 12.8% HVAC is roughly the ceiling for pure setpoint control on this
 model in this weather week.
 
 The comfort column deserves comment, because it changed during Phase 2. Before the write-time
@@ -372,7 +372,7 @@ clamp through tool ok: 900 -> 25.0 (cooling 900.00 -> 25.00 (bounds 22.5-25.0))
 tool guards ok: blank reason and unknown zone both rejected
 audit row ok: warm afternoon, widen band
 full MCP run ok: 169 decisions, 845 audit rows, 23.71s wall clock
-  scripted controller: +3.24% facility / +12.76% HVAC, 0 violations
+  scripted controller: +3.24% facility / +12.74% HVAC, 0 violations
 all MCP checks passed
 ```
 
