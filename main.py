@@ -43,6 +43,12 @@ def main():
     b.add_argument("run_id", type=int)
     b.add_argument("baseline_run_id", type=int)
 
+    d = sub.add_parser("dashboard", help="write the savings dashboard as one HTML file")
+    d.add_argument("run_dir")
+    d.add_argument("--against", required=True, help="baseline run directory")
+    d.add_argument("--run-id", type=int, default=None, help="audit run_id for the decision log")
+    d.add_argument("--out", default=None)
+
     args = p.parse_args()
 
     if args.command == "backfill":
@@ -51,6 +57,19 @@ def main():
         n = db.backfill_deltas(args.run_id, args.baseline_run_id)
         print(f"updated {n} action rows in run {args.run_id} against baseline "
               f"{args.baseline_run_id}")
+        return
+
+    if args.command == "dashboard":
+        from ecoloop import dashboard
+
+        run_id = args.run_id
+        if run_id is None:
+            report = Path(args.run_dir, "run_report.json")
+            if report.exists():
+                run_id = json.loads(report.read_text()).get("run_id")
+        out = dashboard.build(args.run_dir, args.against, args.out, run_id=run_id,
+                              meta={"run": Path(args.run_dir).name})
+        print(f"wrote {out}")
         return
 
     if args.command == "metrics":

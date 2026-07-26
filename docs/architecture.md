@@ -294,10 +294,186 @@ callback.
 That last row is the plumbing working, not intelligence — the controller is six lines of
 if/else. It is the bar Phase 3's LLM has to justify itself against.
 
-## Prompt strategy
+## Phase 3 — the LLM supervisor (2026-07-26)
 
-*(Phase 3)*
+### Provider layer
+
+Three functions, not a class hierarchy, because the only thing that differs between providers is
+request shape. `LLM_PROVIDER` selects one:
+
+| value | reaches | notes |
+|---|---|---|
+| `openai` | Groq, Together, OpenRouter, vLLM | any OpenAI-compatible endpoint via `LLM_BASE_URL` |
+| `gemini` | Google Generative Language API | needs schema conversion, see below |
+| `ollama` | local Ollama | the venue-has-no-internet fallback |
+
+Tool schemas come from the MCP server's own `list_tools()` rather than being written a second
+time. Two hand-maintained copies of the same signature is how a tool silently stops matching.
+
+**Gemini needs a schema sanitizer and the others do not.** FastMCP derives schemas from type
+hints, so `float | None` arrives as `anyOf: [{type: number}, {type: null}]` carrying `title` and
+`default`. Gemini's function declarations reject the unknown keys and cannot read the `anyOf`, so
+optional arguments have to be collapsed to their non-null type and simply left out of `required`.
+`sanitize_schema` does that recursively; the OpenAI-compatible path passes the schema through
+untouched.
+
+### The requirement conflict, recorded
+
+The problem statement mandates an open-source LLM. Gemini is proprietary. The build ran on Gemini
+first at the user's explicit direction, and then moved to Groq serving Llama 3.3 70B and
+`openai/gpt-oss-120b`, which is what `docs/requirements.md` line 129 specified in the first place.
+The provider layer exists so this stayed a two-line change in `.env`.
+
+### What the first live run got wrong
+
+The plumbing worked immediately: 102 decisions logged, **zero clamped**, every proposal inside the
+envelope unaided. The control policy was the problem, and the audit trail's `reason` column is
+what made it diagnosable rather than merely disappointing:
+
+```
+07-01 16:00  all zones  cool 22.5   "Lowering cooling setpoint to the minimum
+                                     allowed to reduce energy consumption"
+```
+
+That is backwards. Lowering a cooling setpoint makes the chiller work harder. Two root causes,
+both in the prompt rather than the model:
+
+1. **The prompt never said which direction saves energy.** It described objectives and bounds and
+   left the physics implicit, so the model inferred "lower setpoint" meant "less energy" and
+   argued for it confidently.
+2. **Each call was stateless.** With no view of its own previous move, the model reversed
+   direction six times in six simulated hours: 25.0 → 24.0 → 23.9 → 23.9 → 22.5 → 25.0, each
+   reversal separately justified.
+
+### Prompt strategy
+
+The system prompt is ~500 tokens and states, in order:
+
+- **The direction that saves energy, first, before the objectives.** Raising the cooling setpoint
+  saves; lowering it costs; the single legitimate reason to lower is comfort. This is stated as
+  the most expensive mistake available, because it was.
+- **Priorities, ranked**, so the model has a tie-break rule rather than a list of nice things:
+  occupied comfort, then HVAC electricity, then load shifting.
+- **The building's own behaviour**: occupancy comes from the payload and outranks the clock;
+  thermal mass makes pre-cooling one to three hours ahead worthwhile and makes pre-cooling at
+  03:00 waste.
+- **A no-reversal rule that points at a specific column.** The state payload carries `you_set`,
+  the agent's own previous setpoint per zone, so "do not reverse yourself" is checkable by the
+  model rather than an aspiration.
+- **A reason requirement that names what a reason must contain**: that zone's own temperature and
+  occupancy. One sentence pasted across five zones was the observed failure, so the prompt rules
+  it out explicitly.
+
+The state payload is a fixed-width table, not JSON: floats to one decimal, no repeated keys,
+~500 characters. It is sent once per decision, so its size is a real cost rather than a style
+preference. `get_state` remains exposed as a tool for the model to re-query, but state is injected
+into the prompt so the common case costs one round trip instead of two.
+
+Two behaviours are pinned by tests rather than by hope: `test_prompt_states_which_direction_saves_energy`
+asserts the direction sentences are present, and `test_previous_setpoint_is_shown_to_the_model`
+asserts `you_set` renders per zone and shows a dash for zones never touched.
+
+Verified on five scenarios with known-correct answers before spending a full run's tokens:
+
+| scenario | before the rewrite | after |
+|---|---|---|
+| occupied, comfortable, 33 °C outside | lowered to 22.5 "to reduce energy" | raises to 25.0, cites saving |
+| empty building, 02:00 | templated "pre-cooling" | 25.0, top of envelope |
+| occupied at 25.8 °C | — | lowers to 23.5, cites comfort not energy |
+| held 25.0, nothing changed | walked it down | no tool call at all |
+| empty, 05:00, arrivals at 06:00 | pre-cooled at 00:15 | declines, holds 25.0 |
+
+### Prompt latency management
+
+The EnergyPlus callback is synchronous: the simulation clock is stopped while Python runs. The
+sim itself is free (0.83 s for 7 days, 0.0016 ms median callback), so **LLM latency is the entire
+time budget**. Four mechanisms keep it bounded:
+
+**Decouple decision cadence from control cadence.** The LLM decides on a supervisory cadence; the
+deterministic controller applies the last decision on all 672 timesteps. Setpoints persist between
+decisions, so a slow model degrades resolution rather than stalling the clock.
+
+**Measured latency drives the cadence, not the reverse.**
+
+| model | median per decision | notes |
+|---|---|---|
+| `gemini-flash-latest` | 19.9 s | thinking tokens dominate; unusable at hourly cadence |
+| `llama-3.3-70b-versatile` | 0.99 s | |
+| `openai/gpt-oss-120b` | ~1.4 s | |
+
+**A hard timeout, and no unbounded waits.** `LLM_TIMEOUT_S` bounds connect and read. A timeout is
+a failure like any other and takes the degradation path rather than blocking the callback.
+
+**Rate limits are treated as queueing, not as faults.** This is the non-obvious one. Free tiers
+meter the loop hard and each provider states its limit differently: Gemini counts requests per
+minute, Groq counts *tokens* per minute and per day. A run makes 85–169 decisions, so 429 is the
+normal case. `_post_retrying` honours the delay the provider asks for, read from a `retry-after`
+header, Gemini's structured `RetryInfo`, or Groq's prose, and `LLM_MIN_INTERVAL_S` paces requests
+so a request is not spent discovering the window is shut. Without this, three consecutive rate
+limits tripped the three-strikes rule and degraded a run that had nothing wrong with it — which is
+exactly what happened on the first Groq attempt: 9 real decisions, then 160 hours of rule-based
+control.
+
+**The token budget sets the achievable cadence.** Measured at 1509 prompt + ~260 completion ≈
+1770 tokens per decision, against published free-tier daily caps:
+
+| model | tokens/day | decisions affordable | hourly run (169) fits? |
+|---|---|---|---|
+| `llama-3.3-70b-versatile` | 100K | ~60 | no |
+| `openai/gpt-oss-120b` | 200K | ~115 | no |
+| `llama-3.1-8b-instant` | 500K | ~290 | yes, but an 8B model reasons worse |
+
+Hourly cadence over 7 days is not reachable on a free tier with a competent model. The submission
+run therefore uses a 2-hour cadence (85 decisions, ~145K tokens), which fits with margin. This is
+a quota constraint, not a design preference, and it is recorded here rather than presented as a
+choice.
+
+### Degradation path (FR-2)
+
+Every failure produces a safe setpoint rather than an exception or, worse, silence:
+
+| failure | behaviour |
+|---|---|
+| provider raises or times out | safe default staged for every zone, tagged `fallback` |
+| empty response, no tool call, no text | same, and the `finishReason` is logged |
+| tool call with a blank `reason` | dropped before it reaches the tool, counted as a failure |
+| every proposal rejected | fallback, strike counted |
+| all calls are explicit holds | counted as a decision, no fallback, no strike |
+| 3 consecutive failures | stop calling the provider, rule-based for the rest of the run |
+| a success after failures | strike count clears |
+
+The second-to-last row was learned from Llama, which signals "leave this zone alone" by calling
+`set_setpoint` with both setpoints null rather than by staying silent. Treated naively that reads
+as five rejections, so a building that was already comfortable for three consecutive hours would
+have degraded the run precisely because the model was doing the right thing.
+
+`tests/test_degradation.py` covers all of it with the provider monkeypatched: 14 checks, no LLM
+and no EnergyPlus required.
 
 ## Log handling
 
-*(Phase 3–4)*
+EnergyPlus is verbose by design. A 7-day run at a 15-minute timestep writes `eplusout.eso`,
+`.mtr`, `.mtd`, `.audit`, `.err` and an HTML table set — tens of megabytes, most of it numeric
+detail nobody asked for. The technical approach is to **never put simulation logs in a prompt**.
+
+**Read structured state, do not parse output files.** Values come from the EMS API by handle
+(`get_variable_value`, `get_meter_value`) while the simulation runs. There is no log parsing on
+the hot path, so log volume has no effect on latency, token cost, or correctness. This is also why
+the loop can be live at all: the output files are not complete until the run ends.
+
+**Compact at the source.** The per-decision payload is a ~500-character fixed-width table covering
+five zones, outdoor conditions, both meters and the schedule's own intent. It does not grow with
+run length. Sending the equivalent JSON would roughly triple it, and against a 12,000 tokens/minute
+ceiling that is the difference between a run completing and a run degrading.
+
+**Write the bulk out of band.** The 3360 timeseries rows are batched into SQLite once at end of
+run rather than inserted 3360 times inside the callback, and the CSV trace is written once. Only
+per-decision rows go through the audit path while the sim is live.
+
+**Surface errors, not their volume.** EnergyPlus severe and fatal messages are raised through
+`issue_severe`/`stop_simulation` and recorded in the `eplus_errors` table with severity and text.
+When a handle fails to resolve, the run stops loudly at the first opportunity with the offending
+names rather than retrying a wrong name 672 times and finishing with an empty trace and exit
+code 0. FR-6, which would let the model read those rows and propose an IDF-level fix, is the one
+consumer of log content that is planned to reach the LLM, and it is scoped to extracted error text
+rather than raw files.
