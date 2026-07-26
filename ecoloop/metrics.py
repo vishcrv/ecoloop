@@ -11,13 +11,10 @@ shape from SQLite without touching the maths.
 import argparse
 import csv
 import json
+from datetime import datetime
 from pathlib import Path
 
-# Comfort envelope for occupied hours. Set in Phase 1 from the baseline run's own occupied
-# temperature distribution (see docs/architecture.md) — not a guessed placeholder, and wide
-# enough that the baseline itself complies, so a violation always means the controller caused it.
-COMFORT_MIN_C = 21.0
-COMFORT_MAX_C = 25.0
+from ecoloop.config import COMFORT_MAX_C, COMFORT_MIN_C  # noqa: E402
 
 
 def load_trace(run_dir: Path) -> list[dict]:
@@ -37,6 +34,17 @@ def load_trace(run_dir: Path) -> list[dict]:
     return rows
 
 
+def _timestep_seconds(facility_rows: list[dict], default: float = 900.0) -> float:
+    """Derive the zone timestep from the data rather than assuming 15 minutes."""
+    stamps = [r["sim_time"] for r in facility_rows[:3]]
+    if len(stamps) < 2:
+        return default
+    fmt = "%m-%d %H:%M"
+    a, b = (datetime.strptime(x, fmt) for x in stamps[:2])
+    delta = (b - a).total_seconds()
+    return delta if delta > 0 else default
+
+
 def summarize(rows: list[dict], exclude_zones=()) -> dict:
     zones = sorted({r["zone"] for r in rows})
     if not zones:
@@ -46,16 +54,24 @@ def summarize(rows: list[dict], exclude_zones=()) -> dict:
     # would multiply the building's consumption by the zone count.
     anchor = zones[0]
     facility_rows = [r for r in rows if r["zone"] == anchor]
+    step_seconds = _timestep_seconds(facility_rows)
     energy_j = sum(r["facility_electricity_j"] for r in facility_rows)
     hvac_j = sum(r["hvac_electricity_j"] for r in facility_rows)
     n_steps = len(facility_rows)
-    hours = n_steps * 0.25  # 15-minute zone timestep
+    step_hours = step_seconds / 3600.0
+    hours = n_steps * step_hours
 
+    # Energy per timestep divided by the timestep length gives average power over it. The
+    # divisor used to be a hardcoded 900, correct only while Timestep stays at 4 per hour.
     peak_kw = max(
-        (r["facility_electricity_j"] / 900.0 / 1000.0 for r in rows if r["zone"] == anchor),
+        (r["facility_electricity_j"] / step_seconds / 1000.0 for r in facility_rows),
         default=0.0,
     )
 
+    # FR-5 exclusion applies to COMFORT scoring only. Facility and HVAC electricity are
+    # metered at the plant, not per zone, so a watchdog-failed zone cannot be subtracted from
+    # the energy figure. Saying so is more honest than silently excluding it from one metric
+    # and not the other.
     scored = [r for r in rows if r["zone"] not in exclude_zones]
     occupied = [r for r in scored if r["occupants"] > 0]
     violations = [
@@ -63,15 +79,17 @@ def summarize(rows: list[dict], exclude_zones=()) -> dict:
     ]
     # Degree-hours outside the band: severity, not just a count. 0.25 h per timestep.
     degree_hours = sum(
-        max(COMFORT_MIN_C - r["zone_temp_c"], r["zone_temp_c"] - COMFORT_MAX_C, 0.0) * 0.25
+        max(COMFORT_MIN_C - r["zone_temp_c"], r["zone_temp_c"] - COMFORT_MAX_C, 0.0) * step_hours
         for r in occupied
     )
 
     return {
         "zones": zones,
         "excluded_zones": list(exclude_zones),
+        "exclusion_applies_to": "comfort scoring only; energy is metered plant-wide",
         "timesteps": n_steps,
-        "simulated_hours": hours,
+        "timestep_seconds": step_seconds,
+        "simulated_hours": round(hours, 2),
         "total_kwh": round(energy_j / 3.6e6, 2),
         # The controllable share: fan + chiller + boiler ancillary + pumps. Lights and plug
         # loads are schedule-driven and identical across runs.
@@ -95,7 +113,9 @@ def compare(baseline: dict, ai: dict) -> dict:
         "baseline_kwh": baseline["total_kwh"],
         "ai_kwh": ai["total_kwh"],
         "kwh_saved": round(saved, 2),
-        "pct_reduction": round(100 * saved / baseline["total_kwh"], 2),
+        "pct_reduction": round(100 * saved / baseline["total_kwh"], 2)
+        if baseline["total_kwh"]
+        else 0.0,
         # Reported alongside the facility number, never instead of it: the facility figure is
         # what the problem statement asks for, the HVAC figure is what the controller touched.
         "baseline_hvac_kwh": baseline["hvac_kwh"],

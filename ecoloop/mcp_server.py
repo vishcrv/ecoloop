@@ -13,7 +13,7 @@ import threading
 
 from mcp.server.fastmcp import FastMCP
 
-from ecoloop import db, safety, state
+from ecoloop import config, db, safety, state
 
 mcp = FastMCP("eco-loop")
 
@@ -37,8 +37,8 @@ def get_state(zone: str | None = None) -> dict:
         if zone not in zones:
             return {"error": f"unknown zone {zone!r}", "known_zones": sorted(zones)}
         snap = {**snap, "zones": {zone: zones[zone]}}
-    snap["setpoint_bounds"] = safety.bounds()
-    snap["comfort_band_c"] = {"min": 21.0, "max": 25.0, "applies": "occupied hours"}
+    snap["setpoint_bounds"] = config.setpoint_bounds()
+    snap["comfort_band_c"] = config.comfort_band()
     return snap
 
 
@@ -88,7 +88,10 @@ def set_setpoint(zone: str, reason: str, cooling: float | None = None,
             timestamp=snap.get("sim_time", ""),
             zone=zone,
             reason=reason,
-            action_source=state.get_snapshot().get("action_source", "llm"),
+            # Real, not a default that always wins. The caller sets this on the shared state
+            # before invoking the agent, so a fallback or watchdog write is distinguishable
+            # from an LLM decision in the log — which FR-2 and FR-5 both depend on.
+            action_source=state.action_source(),
             proposed_cooling=cooling,
             proposed_heating=heating,
             final_cooling=result.cooling,

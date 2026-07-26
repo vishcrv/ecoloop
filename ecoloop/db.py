@@ -208,6 +208,77 @@ def record_applied(run_id, sim_time, zone, cooling, heating, note, source="write
         conn.commit()
 
 
+def backfill_deltas(run_id: int, baseline_run_id: int, window_minutes: int = 60) -> int:
+    """Populate `energy_delta` and `comfort_delta` on this run's action rows.
+
+    Neither can be known when the decision is made, so they are filled in afterwards against
+    the baseline run at the same simulated time. Definitions, stated because a delta without
+    one is just a number:
+
+      energy_delta  kWh of HVAC electricity over the `window_minutes` following the action,
+                    minus the same window in the baseline run. Negative means the action
+                    period used less than baseline. This is a WHOLE-BUILDING figure repeated
+                    on each zone's row for that decision: HVAC electricity is metered at the
+                    plant, not per zone, so it cannot honestly be attributed to one zone.
+
+      comfort_delta degree-hours outside the comfort band for THAT zone over the same window,
+                    minus the baseline's. This one is genuinely per zone. Positive means the
+                    action cost comfort relative to baseline.
+
+    Returns the number of rows updated.
+    """
+    from ecoloop.config import COMFORT_MAX_C, COMFORT_MIN_C
+
+    with _lock:
+        conn = connect()
+
+        def series(rid):
+            out = {}
+            for r in conn.execute(
+                "SELECT sim_time, zone, zone_temp_c, occupants, hvac_electricity_j"
+                " FROM timeseries WHERE run_id=? ORDER BY sim_time", (rid,)):
+                out.setdefault(r["zone"], {})[r["sim_time"]] = r
+            return out
+
+        run_s, base_s = series(run_id), series(baseline_run_id)
+        if not run_s or not base_s:
+            return 0
+
+        ordered = sorted({t for z in run_s.values() for t in z})
+        index = {t: i for i, t in enumerate(ordered)}
+        step_min = 15  # zone timestep; window is expressed in whole timesteps below
+        span = max(1, window_minutes // step_min)
+
+        def window_stats(src, zone, start_idx):
+            hvac_j = 0.0
+            deg_h = 0.0
+            for t in ordered[start_idx:start_idx + span]:
+                r = src.get(zone, {}).get(t)
+                if r is None:
+                    continue
+                hvac_j += r["hvac_electricity_j"] or 0.0
+                if (r["occupants"] or 0) > 0:
+                    temp = r["zone_temp_c"]
+                    deg_h += max(COMFORT_MIN_C - temp, temp - COMFORT_MAX_C, 0.0) * (step_min / 60)
+            return hvac_j, deg_h
+
+        updated = 0
+        for a in conn.execute(
+            "SELECT id, zone, timestamp FROM actions WHERE run_id=?", (run_id,)).fetchall():
+            i = index.get(a["timestamp"])
+            if i is None:
+                continue
+            run_j, run_dh = window_stats(run_s, a["zone"], i)
+            base_j, base_dh = window_stats(base_s, a["zone"], i)
+            conn.execute(
+                "UPDATE actions SET energy_delta=?, comfort_delta=? WHERE id=?",
+                (round((run_j - base_j) / 3.6e6, 5), round(run_dh - base_dh, 5), a["id"]),
+            )
+            updated += 1
+        conn.commit()
+        return updated
+
+
 def log_timeseries(run_id: int, rows: list[dict]):
     """Batched: called once at end of run rather than 3360 times mid-callback."""
     with _lock:

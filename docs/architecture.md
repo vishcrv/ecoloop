@@ -177,7 +177,7 @@ every timestep rather than only at decision time:
 | Occupied cooling → 25.0 °C | +3.24% | +12.74% | 0 | 0.00 |
 | Occupied cooling → 24.5 °C | +1.85% | +7.30% | 0 | 0.00 |
 | → 25.0 °C + precool 04:00–06:00 | +3.26% | +12.82% | 0 | 0.00 |
-| Phase-0 bang-bang (`--mode hardcoded`) | −0.17% | −0.66% | 0 | 0.00 |
+| Phase-0 bang-bang (`--mode hardcoded`) | −0.35% | −1.39% | 0 | 0.00 |
 
 Two things follow, and the second one is uncomfortable.
 

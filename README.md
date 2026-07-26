@@ -197,7 +197,7 @@ even available on this model. All figures below are from the current build.
 | Occupied cooling to 24.5 °C | +1.85% | +7.30% | 0 | 0.00 |
 | 25.0 °C plus precool 04:00 to 06:00 | +3.26% | +12.82% | 0 | 0.00 |
 | Scripted controller through MCP | +3.24% | +12.74% | 0 | 0.00 |
-| Phase 0 bang-bang law | −0.17% | −0.66% | 0 | 0.00 |
+| Phase 0 bang-bang law | −0.35% | −1.39% | 0 | 0.00 |
 
 About 3.3% facility and 12.8% HVAC is roughly the ceiling for pure setpoint control on this
 model in this weather week.
@@ -350,7 +350,7 @@ EnergyPlus output set, and 3360 rows into `ecoloop.db`.
 ```
 
 The hardcoded mode is Phase 0 bang-bang control. It exists to prove actuator writes land, and it
-deliberately performs worse than the baseline. A reading near −0.17% facility with zero comfort
+deliberately performs worse than the baseline. A reading near −0.35% facility with zero comfort
 violations means the control path is healthy and the safety layer is holding a bad policy inside
 the band.
 

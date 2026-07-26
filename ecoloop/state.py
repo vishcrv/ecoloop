@@ -25,14 +25,32 @@ _snapshot: dict = {}
 # decision made at 09:00 keeps being applied until the next one replaces it.
 _pending: dict = {}
 _run_id: int | None = None
+# Who is responsible for the setpoints being staged right now. The caller sets this before
+# invoking the agent, so the audit trail can tell an LLM decision apart from a degraded
+# fallback or a watchdog takeover. FR-2 and FR-5 both depend on that distinction, and it used
+# to be a dict lookup on a key nobody ever wrote, so every row said "llm".
+_action_source: str = "llm"
 
 
 def reset(run_id: int | None = None):
-    global _run_id
+    global _run_id, _action_source
     with _lock:
         _snapshot.clear()
         _pending.clear()
         _run_id = run_id
+        _action_source = "llm"
+
+
+def set_action_source(source: str):
+    """One of: llm, scripted, fallback, watchdog_fallback, hardcoded."""
+    global _action_source
+    with _lock:
+        _action_source = source
+
+
+def action_source() -> str:
+    with _lock:
+        return _action_source
 
 
 def set_run_id(run_id: int):

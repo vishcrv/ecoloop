@@ -39,7 +39,19 @@ def main():
     m.add_argument("run_dir")
     m.add_argument("--against")
 
+    b = sub.add_parser("backfill", help="fill energy_delta/comfort_delta on an AI run's actions")
+    b.add_argument("run_id", type=int)
+    b.add_argument("baseline_run_id", type=int)
+
     args = p.parse_args()
+
+    if args.command == "backfill":
+        from ecoloop import db
+
+        n = db.backfill_deltas(args.run_id, args.baseline_run_id)
+        print(f"updated {n} action rows in run {args.run_id} against baseline "
+              f"{args.baseline_run_id}")
+        return
 
     if args.command == "metrics":
         from ecoloop import metrics

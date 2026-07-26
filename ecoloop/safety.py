@@ -12,27 +12,17 @@ What the clamp does and does not promise:
 """
 
 import math
-import os
 
-# Setpoint envelope, distinct from the comfort band on zone *temperature* ([21, 25] °C).
-# The cooling floor is 22.5 rather than 22.0 for a specific reason: enforcing MIN_DEADBAND_C
-# can force the heating setpoint down to (cooling - 1.5), and 22.5 - 1.5 = 21.0 is exactly the
-# comfort floor. A lower cooling bound would let the deadband guard push heating below the band
-# it is supposed to protect.
-COOL_MIN_C = float(os.environ.get("SETPOINT_COOL_MIN_C", 22.5))
-COOL_MAX_C = float(os.environ.get("SETPOINT_COOL_MAX_C", 25.0))
-HEAT_MIN_C = float(os.environ.get("SETPOINT_HEAT_MIN_C", 20.0))
-HEAT_MAX_C = float(os.environ.get("SETPOINT_HEAT_MAX_C", 23.0))
-
-# Minimum gap between heating and cooling setpoints. Without it a controller can command
-# simultaneous heating and cooling, which burns energy in both directions at once.
-MIN_DEADBAND_C = 1.5
-
-# Applied when the LLM fails entirely. These are the baseline schedule's own occupied values,
-# so a total agent failure degrades to exactly the behaviour we are benchmarking against —
-# never to "no write happened silently".
-SAFE_COOL_C = 23.9
-SAFE_HEAT_C = 22.2
+from ecoloop.config import (
+    COOL_MAX_C,
+    COOL_MIN_C,
+    HEAT_MAX_C,
+    HEAT_MIN_C,
+    MIN_DEADBAND_C,
+    SAFE_COOL_C,
+    SAFE_HEAT_C,
+    setpoint_bounds,
+)
 
 
 class ClampResult:
@@ -143,13 +133,5 @@ def safe_default() -> ClampResult:
     return ClampResult(SAFE_COOL_C, SAFE_HEAT_C, True, ["agent unavailable: safe default applied"])
 
 
-def bounds() -> dict:
-    """Handed to the LLM in the state payload, so it can aim inside the envelope rather than
-    discover it by being clamped."""
-    return {
-        "cooling_setpoint_min_c": COOL_MIN_C,
-        "cooling_setpoint_max_c": COOL_MAX_C,
-        "heating_setpoint_min_c": HEAT_MIN_C,
-        "heating_setpoint_max_c": HEAT_MAX_C,
-        "min_deadband_c": MIN_DEADBAND_C,
-    }
+# Re-exported so callers can keep using safety.bounds() without knowing where it lives.
+bounds = setpoint_bounds

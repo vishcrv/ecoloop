@@ -16,12 +16,12 @@ listed so they are not rediscovered later.
 | 2 | Decision cadence depends on host timezone | P0 | FIXED. Was non-reproducible; decisions fired at :30 not :00 |
 | 3 | Audit trail records the staged value, not the written one | P0 | FIXED. FR-3 log could disagree with the building |
 | 4 | Handle-resolution failure reports success | P0 | FIXED. Was exit 0 with zero rows |
-| 5 | Comfort band defined in three places, env vars read by nobody | P1 | Config changes silently ignored |
-| 6 | `action_source` is always `llm` | P1 | Cannot distinguish LLM from fallback in the log |
-| 7 | `energy_delta` / `comfort_delta` never populated | P1 | Spec'd FR-3 columns are always NULL |
-| 8 | Peak demand hardcodes a 900-second timestep | P1 | Wrong kW if `Timestep` changes |
-| 9 | Zone exclusion affects comfort only, not energy | P1 | FR-5 savings exclusion is not real |
-| 10 | `hardcoded` mode proposes 26.0 above the 25.0 ceiling | P1 | Mode silently no longer does what it says |
+| 5 | Comfort band defined in three places, env vars read by nobody | P1 | FIXED. config.py is the single source |
+| 6 | `action_source` is always `llm` | P1 | FIXED. set on shared state per run |
+| 7 | `energy_delta` / `comfort_delta` never populated | P1 | FIXED. backfilled against baseline |
+| 8 | Peak demand hardcodes a 900-second timestep | P1 | FIXED. derived from the trace |
+| 9 | Zone exclusion affects comfort only, not energy | P1 | FIXED by stating the limit; HVAC is metered plant-wide |
+| 10 | `hardcoded` mode proposes 26.0 above the 25.0 ceiling | P1 | FIXED. proposes inside the envelope |
 | 11 | No agent timeout or consecutive-failure fallback | P2 | Phase 3 robustness requirement |
 | 12 | MCP client has no reconnect and no connect guard | P2 | One transport blip ends the run's agency |
 | 13 | Assorted smaller gaps | P2 | See section |
@@ -389,7 +389,26 @@ failed=True and a non-zero CLI exit, and must not silently write an empty trace.
 
 ---
 
-## P1 findings
+## P1 findings  [ALL FIXED]
+
+Resolved in one pass. `ecoloop/config.py` now holds every tunable and `safety`, `metrics`,
+`mcp_server` and `runner` import from it; the duplicated comfort-band literals are gone and
+`COMFORT_TEMP_MIN_C` / `COMFORT_TEMP_MAX_C` are read rather than decorative. `action_source`
+is set on the shared state by whoever starts the run and restored on reset. `energy_delta` and
+`comfort_delta` are backfilled by `db.backfill_deltas(run_id, baseline_run_id)` against the
+baseline at the same simulated time, with the definitions written into the docstring, since a
+delta without a stated definition is just a number. The 900-second literal is replaced by a
+timestep derived from the trace. Zone exclusion is documented as comfort-only because HVAC
+electricity is metered plant-wide and cannot honestly be attributed per zone. `hardcoded` mode
+proposes inside its own envelope, which moved its measured result from -0.17% to -0.35% facility
+now that its values are no longer being silently clamped.
+
+`PHASE0_ZONE` was removed from `.env`: the CLI stopped passing it when the runner went
+five-zone, and an env var nothing reads is worse than no env var.
+
+Guarded by `tests/test_config_and_audit.py`, which needs no EnergyPlus.
+
+### Original findings
 
 ### 5. The comfort band lives in three places and the env vars are dead
 

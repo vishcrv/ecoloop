@@ -21,8 +21,7 @@ from pathlib import Path
 
 from ecoloop import safety
 from ecoloop import state as shared_state
-
-ZONES = ("SPACE1-1", "SPACE2-1", "SPACE3-1", "SPACE4-1", "SPACE5-1")
+from ecoloop.config import COOL_MAX_C, COOL_MIN_C, SCHEDULE_COOL, SCHEDULE_HEAT, ZONES
 
 # Facility electricity, summed from its three constituent meters rather than read from
 # Electricity:Facility directly. Two reasons, both found the hard way in Phase 0:
@@ -41,14 +40,11 @@ ZONE_VARS = {
     "heat_sp": "Zone Thermostat Heating Setpoint Temperature",
 }
 
-# The thermostat schedules the building would follow with no controller attached. Read via the
-# `Schedule Value` variable rather than the zone thermostat variables, because those report the
-# *effective* setpoint and therefore reflect our own actuator writes. Clamping against a value
-# we ourselves produced last timestep makes the guard oscillate; clamping against the schedule's
-# intent is stable and is also the honest definition of "what the baseline would have done".
-SCHEDULE_COOL = os.environ.get("COOL_SETPOINT_SCHEDULE", "Clg-SetP-Sch")
-SCHEDULE_HEAT = os.environ.get("HEAT_SETPOINT_SCHEDULE", "Htg-SetP-Sch")
-
+# SCHEDULE_COOL / SCHEDULE_HEAT name the thermostat schedules the building would follow with no
+# controller attached. They are read through the `Schedule Value` variable rather than the zone
+# thermostat variables, because those report the *effective* setpoint and so reflect our own
+# actuator writes. Clamping against a value we produced last timestep makes the guard oscillate;
+# the schedule's intent is stable and is the honest definition of what the baseline would do.
 # Fixed reference point for cadence bucketing. Any constant would do; what matters is that it
 # is not the local-time epoch, so the result does not move with the host's UTC offset.
 _EPOCH = datetime(1970, 1, 1)
@@ -176,8 +172,11 @@ class ControlLoop:
         if self.mode == "baseline":
             return {}  # the entire difference between the two runs lives on this line
         if self.mode == "hardcoded":
+            # Phase 0's bang-bang law, expressed inside the setpoint envelope. The original
+            # used 26.0, above the 25.0 ceiling, so every proposal was silently clamped and
+            # the mode no longer ran the law its docstring described.
             return {
-                z: (23.0 if snapshot["zones"][z]["temp"] > 24.0 else 26.0, None)
+                z: (COOL_MIN_C if snapshot["zones"][z]["temp"] > 24.0 else COOL_MAX_C, None)
                 for z in self.zones
             }
         if self.mode == "ai":
@@ -400,6 +399,8 @@ def run(eplus_path, idf, epw, out_dir, mode="baseline", decide=None, zones=ZONES
 
         run_id = db.start_run(mode, idf, epw)
     shared_state.reset(run_id)
+    # The audit trail must be able to tell an LLM decision from a scripted or degraded one.
+    shared_state.set_action_source({"ai": "llm"}.get(mode, mode))
 
     api = load_api(eplus_path)
     state = api.state_manager.new_state()
