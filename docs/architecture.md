@@ -450,6 +450,51 @@ have degraded the run precisely because the model was doing the right thing.
 `tests/test_degradation.py` covers all of it with the provider monkeypatched: 14 checks, no LLM
 and no EnergyPlus required.
 
+### Phase 3 results (measured, 2026-07-26)
+
+Submission run: `openai/gpt-oss-120b` via Groq, 7 simulated days, 2-hour supervisory cadence,
+85 decisions, identical IDF and weather to the baseline.
+
+| | baseline | AI | change |
+|---|---|---|---|
+| Total building electricity | 920.23 kWh | 889.46 kWh | **−3.34%** (−30.77 kWh) |
+| HVAC electricity | 233.85 kWh | 203.08 kWh | **−13.16%** (−30.77 kWh) |
+| Peak demand | 18.333 kW | 17.423 kW | **−4.96%** |
+| Comfort violations (occupied) | 0 | 2 | +2 |
+| Comfort degree-hours (occupied) | 0.00 | 0.01 | +0.01 |
+
+Run health:
+
+| | |
+|---|---|
+| LLM calls / failures | 85 / **0** |
+| Degraded to rule-based | **no** |
+| Setpoint reversals | **0** |
+| Write-time clamp events | **0** |
+| Callback errors | 0 |
+| Median callback | 0.0019 ms |
+| Median LLM latency | 1.3 s (net of a 979 s deliberate rate-limit wait) |
+| Wall clock | 1094 s, of which 1093 s is the agent |
+
+**The two comfort violations are real and should not be rounded away.** Occupied temperature
+dipped to 20.98 °C against a 21.0 °C floor: 0.02 °C for two timesteps, 0.01 degree-hours in
+total. The baseline holds zero. It is a marginal breach rather than a comfortable claim of
+parity, and the honest framing is that the AI run bought 3.34% for a hair of comfort the
+baseline did not spend.
+
+**Against the fixed-rule ceiling.** Phase 2 measured the best hand-written rule at +3.24%
+facility / +12.74% HVAC with zero violations. The LLM run reaches +3.34% / +13.16% and also
+takes 0.91 kW off the peak, which the fixed rule did not. So the model edges a good static
+policy rather than transforming the result, and it does so while writing a defensible sentence
+for every change. On a single week of Chicago July weather that margin is thin enough that it
+should be described as competitive with a tuned rule, not as a decisive win over it. The
+argument for the LLM is that it generalises to conditions nobody wrote a rule for, and that
+claim is not proven by one week.
+
+**Zero clamps and zero reversals are the prompt's result, not the safety layer's.** The clamp
+was ready on all 672 timesteps and never had to act, and the model never contradicted its own
+previous move. Both were failure modes in the first live run.
+
 ## Log handling
 
 EnergyPlus is verbose by design. A 7-day run at a 15-minute timestep writes `eplusout.eso`,

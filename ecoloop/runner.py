@@ -224,6 +224,13 @@ class ControlLoop:
         nothing to record and stays out of the actions table entirely."""
         if self.mode == "baseline":
             return
+        if cooling is None and heating is None:
+            # Nothing was written: the actuator is released and the IDF schedule is in charge.
+            # Recording that as an action produced rows reading "safety guard changed the
+            # setpoint pair" for zones where no guard ran and no setpoint changed. The absence
+            # of an override is not an action, and the timeseries already carries the
+            # resulting setpoints.
+            return
         pair = (cooling, heating)
         if self._last_applied.get(zone) == pair:
             return

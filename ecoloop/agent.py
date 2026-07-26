@@ -134,13 +134,22 @@ RATE_LIMIT_RETRIES = 6
 # than spending a request to discover the window is shut. Set per provider in .env.
 MIN_REQUEST_INTERVAL_S = float(os.environ.get("LLM_MIN_INTERVAL_S", 13))
 _last_request = 0.0
+_paced = 0.0  # cumulative deliberate wait, excluded from latency reporting
+
+
+def paced_seconds() -> float:
+    """Total time deliberately spent waiting on rate limits, so it can be subtracted from
+    measured latency. Without this the reported per-decision latency is the pacing floor
+    rather than the model, which overstates it by an order of magnitude."""
+    return _paced
 
 
 def _pace():
-    global _last_request
+    global _last_request, _paced
     gap = MIN_REQUEST_INTERVAL_S - (time.monotonic() - _last_request)
     if gap > 0:
         time.sleep(gap)
+        _paced += gap
     _last_request = time.monotonic()
 
 
@@ -410,14 +419,16 @@ class Agent:
             return
 
         user = render_state(snapshot, self.last_sent)
-        t0 = time.perf_counter()
+        t0, paced0 = time.perf_counter(), paced_seconds()
         try:
             result = self._invoke(user)
         except Exception as exc:  # noqa: BLE001 - every failure degrades, none propagate
             self._on_failure(snapshot, f"{type(exc).__name__}: {exc}")
             return
         finally:
-            self.latencies.append(time.perf_counter() - t0)
+            # Net of deliberate rate-limit waiting: this number is meant to answer "how slow is
+            # the model", not "how long did we choose to sleep".
+            self.latencies.append(time.perf_counter() - t0 - (paced_seconds() - paced0))
 
         self.calls += 1
         self.last_text = result.get("text", "")
@@ -496,4 +507,5 @@ class Agent:
             "degraded_to_rule_based": self.degraded,
             "llm_median_s": round(lat[len(lat) // 2], 3) if lat else 0.0,
             "llm_max_s": round(lat[-1], 3) if lat else 0.0,
+            "rate_limit_wait_s": round(paced_seconds(), 1),
         }

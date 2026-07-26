@@ -2,6 +2,18 @@
 __pycache__/
 *.pyc
 .env
-runs/
+# The two runs the savings claim rests on are evidence, not scratch output, so the dashboard
+# and the traces behind it ship with the repo. Everything else under runs/ stays ignored.
+# Note the `runs/*` form: excluding `runs/` outright stops git descending, and a negation
+# under an excluded directory never takes effect.
+runs/*
+!runs/ai_7day/
+!runs/baseline/
+runs/ai_7day/*
+runs/baseline/*
+!runs/ai_7day/dashboard.html
+!runs/ai_7day/trace.csv
+!runs/ai_7day/run_report.json
+!runs/baseline/trace.csv
 *.db
 docs/**/*.pdf

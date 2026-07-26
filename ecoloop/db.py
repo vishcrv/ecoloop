@@ -202,7 +202,10 @@ def record_applied(run_id, sim_time, zone, cooling, heating, note, source="write
                 " applied_heating, applied_note, applied_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, sim_time, zone, cooling, heating, 1, note,
-                 f"safety guard changed the setpoint pair: {note}", source,
+                 # The note says whether anything was actually altered, so the reason must not
+                 # assert that a guard intervened when it only inspected and passed the pair
+                 # through. The audit trail is evidence; it cannot overstate what happened.
+                 f"applied without a matching decision: {note}", source,
                  cooling, heating, note, sim_time),
             )
         conn.commit()
