@@ -176,12 +176,12 @@ every timestep rather than only at decision time:
 |---|---|---|---|---|
 | Occupied cooling → 25.0 °C | +3.24% | +12.74% | 0 | 0.00 |
 | Occupied cooling → 24.5 °C | +1.85% | +7.28% | 0 | 0.00 |
-| → 25.0 °C + precool 04:00–06:00 | +3.36% | +13.23% | 0 | 0.00 |
-| Phase-0 bang-bang (`--mode hardcoded`) | −0.10% | −0.40% | 0 | 0.00 |
+| → 25.0 °C + precool 04:00–06:00 | +3.29% | +12.93% | 0 | 0.00 |
+| Phase-0 bang-bang (`--mode hardcoded`) | −0.17% | −0.66% | 0 | 0.00 |
 
 Two things follow, and the second one is uncomfortable.
 
-~3.4% facility / ~13.2% HVAC is the ceiling for pure setpoint control on this model and weather
+~3.3% facility / ~12.9% HVAC is the ceiling for pure setpoint control on this model and weather
 week. Energy savings barely moved between the two builds.
 
 Comfort compliance did move, from 6 violations to 0 across every policy including the
@@ -193,7 +193,7 @@ That changes the Phase 3 argument. The LLM cannot justify itself on comfort, bec
 table protected by the same validator already scores perfectly. It has to earn its place on
 energy, and on responding to inputs a fixed schedule cannot see — carbon intensity, peak demand,
 and stuck actuators, which is exactly what FR-4 and FR-5 supply in Phase 4. If the LLM lands at
-~3.4% with no signal advantage, the honest conclusion is that this building's setpoint headroom
+~3.3% with no signal advantage, the honest conclusion is that this building's setpoint headroom
 is schedule-shaped and the interesting work is elsewhere.
 
 ## Phase 2 results — MCP tool surface, safety clamp, audit trail (2026-07-26)
@@ -289,7 +289,7 @@ callback.
 | Full 7-day run driven entirely through MCP tool calls | pass |
 | 169 decisions → 845 audit rows, 3360 timeseries rows | pass |
 | 0 callback errors, 0 agent failures, exit code 0 | pass |
-| Scripted controller result | **+3.36% facility / +13.23% HVAC, 0 comfort violations** |
+| Scripted controller result | **+3.24% facility / +12.76% HVAC, 0 comfort violations** |
 
 That last row is the plumbing working, not intelligence — the controller is six lines of
 if/else. It is the bar Phase 3's LLM has to justify itself against.

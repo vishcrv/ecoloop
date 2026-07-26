@@ -12,6 +12,7 @@ Modes:
 """
 
 import csv
+import os
 import statistics
 import sys
 import time
@@ -39,6 +40,14 @@ ZONE_VARS = {
     "cool_sp": "Zone Thermostat Cooling Setpoint Temperature",
     "heat_sp": "Zone Thermostat Heating Setpoint Temperature",
 }
+
+# The thermostat schedules the building would follow with no controller attached. Read via the
+# `Schedule Value` variable rather than the zone thermostat variables, because those report the
+# *effective* setpoint and therefore reflect our own actuator writes. Clamping against a value
+# we ourselves produced last timestep makes the guard oscillate; clamping against the schedule's
+# intent is stable and is also the honest definition of "what the baseline would have done".
+SCHEDULE_COOL = os.environ.get("COOL_SETPOINT_SCHEDULE", "Clg-SetP-Sch")
+SCHEDULE_HEAT = os.environ.get("HEAT_SETPOINT_SCHEDULE", "Htg-SetP-Sch")
 
 
 def load_api(eplus_path: str):
@@ -74,7 +83,10 @@ class ControlLoop:
         self.decisions = 0
         self.decision_failures = 0
         self.decision_seconds = 0.0
-        self.write_clamps = 0
+        self.clamp_events = 0
+        self.overrides = 0
+        self.releases = 0
+        self.ticks = 0
 
     def request_variables(self, state):
         """Must run before run_energyplus: variables not in the IDF's Output:Variable list
@@ -83,6 +95,8 @@ class ControlLoop:
             for var in ZONE_VARS.values():
                 self.ex.request_variable(state, var, zone)
         self.ex.request_variable(state, "Site Outdoor Air Drybulb Temperature", "Environment")
+        for sched in (SCHEDULE_COOL, SCHEDULE_HEAT):
+            self.ex.request_variable(state, "Schedule Value", sched)
 
     def _resolve(self, state) -> bool:
         """Resolve handles once, after the data is ready. -1 means 'not found'.
@@ -96,6 +110,8 @@ class ControlLoop:
             "oat": ex.get_variable_handle(
                 state, "Site Outdoor Air Drybulb Temperature", "Environment"
             ),
+            "sched_cool": ex.get_variable_handle(state, "Schedule Value", SCHEDULE_COOL),
+            "sched_heat": ex.get_variable_handle(state, "Schedule Value", SCHEDULE_HEAT),
             **{f"meter:{m}": ex.get_meter_handle(state, m) for m in POWER_METERS},
         }
         for zone in self.zones:
@@ -212,6 +228,9 @@ class ControlLoop:
                 "outdoor_temp_c": round(ex.get_variable_value(state, h["oat"]), 3),
                 "facility_electricity_j": round(power_j, 1),
                 "hvac_electricity_j": round(hvac_j, 1),
+                # What the thermostat schedule would do right now with no controller attached.
+                "schedule_cooling_c": round(ex.get_variable_value(state, h["sched_cool"]), 3),
+                "schedule_heating_c": round(ex.get_variable_value(state, h["sched_heat"]), 3),
                 "zones": {
                     z: {
                         k: round(ex.get_variable_value(state, h[f"{z}/{k}"]), 3)
@@ -223,20 +242,39 @@ class ControlLoop:
 
             # Final safety gate, applied on EVERY timestep rather than only when a decision is
             # made. A setpoint staged at 05:00 is still in force at 06:00, when the occupied
-            # schedule raises the *heating* setpoint underneath it — if the two cross,
-            # EnergyPlus terminates with a fatal error. Only here, at write time, is the
-            # effective pair actually known, so this is the one place the guarantee can hold.
-            for zone, (cool, heat) in self._control(state, snapshot, dt).items():
-                z = snapshot["zones"][zone]
-                final = safety.clamp(
-                    cool, heat, current_cooling=z["cool_sp"], current_heating=z["heat_sp"]
-                )
-                if final.was_clamped and cool is not None:
-                    self.write_clamps += 1
-                if final.cooling is not None:
-                    ex.set_actuator_value(state, h[f"{zone}/act_cool"], final.cooling)
-                if final.heating is not None:
-                    ex.set_actuator_value(state, h[f"{zone}/act_heat"], final.heating)
+            # schedule raises the *heating* setpoint underneath it. If the two cross,
+            # EnergyPlus terminates with a fatal error, so this is the one place the guarantee
+            # can hold.
+            #
+            # Every actuator is put into an explicit state on every timestep: either overridden
+            # with a validated value, or released back to the IDF schedule. There is no third
+            # "whatever was written earlier" state, because these actuators LATCH. A single
+            # write persists for the rest of the run, which previously left one deadband
+            # correction holding the building at 21 C every night for six days.
+            controls = self._control(state, snapshot, dt)
+            for zone in self.zones:
+                if self.mode == "baseline":
+                    cool = heat = None  # provably identical to running with no callback
+                else:
+                    want_cool, want_heat = controls.get(zone, (None, None))
+                    final = safety.clamp(
+                        want_cool,
+                        want_heat,
+                        current_cooling=snapshot["schedule_cooling_c"],
+                        current_heating=snapshot["schedule_heating_c"],
+                    )
+                    cool, heat = final.cooling, final.heating
+                    if final.was_clamped and (want_cool is not None or want_heat is not None):
+                        self.clamp_events += 1
+
+                for key, value in (("act_cool", cool), ("act_heat", heat)):
+                    handle = h[f"{zone}/{key}"]
+                    if value is None:
+                        ex.reset_actuator(state, handle)  # ~2.6 us, no-op if never set
+                        self.releases += 1
+                    else:
+                        ex.set_actuator_value(state, handle, value)
+                        self.overrides += 1
 
             for zone, z in snapshot["zones"].items():
                 self.rows.append(
@@ -255,7 +293,7 @@ class ControlLoop:
                     }
                 )
 
-            self.ticks = getattr(self, "ticks", 0) + 1
+            self.ticks += 1
             if self.ticks % 4 == 0:  # hourly at 15-min timesteps
                 temps = " ".join(f"{z['temp']:5.1f}" for z in snapshot["zones"].values())
                 print(
@@ -286,7 +324,9 @@ class ControlLoop:
             "agent_decisions": self.decisions,
             "agent_failures": self.decision_failures,
             "agent_total_s": round(self.decision_seconds, 2),
-            "write_time_clamps": self.write_clamps,
+            "write_time_clamp_events": self.clamp_events,
+            "actuator_overrides": self.overrides,
+            "actuator_releases": self.releases,
             "agent_median_s": round(self.decision_seconds / self.decisions, 3)
             if self.decisions
             else 0.0,

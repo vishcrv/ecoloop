@@ -12,7 +12,7 @@ listed so they are not rediscovered later.
 
 | # | Finding | Severity | Effect if shipped |
 |---|---|---|---|
-| 1 | Actuator latch destroys the overnight setback | P0 | +18.8% HVAC energy, savings claim inverted |
+| 1 | Actuator latch destroys the overnight setback | P0 | FIXED. Correctness: a schedule is overridden indefinitely. +3.2% HVAC in a January week, negligible in July |
 | 2 | Decision cadence depends on host timezone | P0 | Non-reproducible; decisions fire at :30 not :00 |
 | 3 | Audit trail records the staged value, not the written one | P0 | FR-3 log disagrees with the building |
 | 4 | Handle-resolution failure reports success | P0 | Empty run exits 0; silent data loss |
@@ -28,10 +28,16 @@ listed so they are not rediscovered later.
 
 ---
 
-## P0-1. The heating actuator latches and destroys the night setback
+## P0-1. The heating actuator latches and destroys the night setback  [FIXED]
 
-This is the most damaging finding. It silently converts an energy-saving policy into an
-energy-losing one, and nothing in the current test suite catches it.
+The controller silently overrides a thermostat schedule it never intended to touch, and keeps
+overriding it for the rest of the run. Nothing in the test suite caught it.
+
+**Correction to an earlier version of this document.** The first draft attributed +18.8% HVAC
+energy to this bug. That was a misattribution: the probe policy used to expose the latch also
+pinned cooling at 22.5 °C all day, and that, not the latch, accounted for the extra energy.
+Isolating the latch by toggling only `reset_actuator` in an otherwise identical build gives the
+real figures below.
 
 ### Evidence
 
@@ -55,10 +61,18 @@ sim_time      temp   heat_sp  cool_sp  occupants
 
 The building is held at 21.0 °C every night and all weekend instead of setting back to 16.7 °C.
 
+Isolated cost, same policy and same build, toggling only `reset_actuator`:
+
 ```
-baseline HVAC       : 233.85 kWh
-latched probe run   : 277.92 kWh   (+18.8%)
+July week     latched 277.92 kWh HVAC   released 278.11 kWh HVAC   -0.07%   (noise)
+January week  latched  69.32 kWh HVAC   released  67.15 kWh HVAC   +3.23%
 ```
+
+In July the lost setback costs almost nothing, because Chicago summer nights rarely call for
+reheat. In January it costs 3.2% of HVAC energy. The severity is therefore about correctness
+and seasonal risk rather than the headline July number: the run currently used for the savings
+claim is barely affected, but a shoulder-season or winter week, which the submission plan
+contemplates adding, would be.
 
 Only five write-time clamps were counted across 3360 writes, which was the tell: after the
 first clamp per zone the latched value satisfies the deadband, so the guard stops firing while
@@ -94,7 +108,23 @@ persists until reset_actuator() is called. Confirm the exact semantics before ch
 Report findings before writing the fix. Do not change control logic while investigating.
 ```
 
-### Fix prompt
+### Resolution
+
+Fixed. `on_timestep` now puts every actuator into an explicit state on every timestep: overridden
+with a validated value, or released with `reset_actuator`. The clamp's reference values changed
+too, from the observed thermostat setpoints to the `Schedule Value` of `Clg-SetP-Sch` and
+`Htg-SetP-Sch`. Reading the observed value meant clamping against a number the controller itself
+had written a timestep earlier, which made the guard oscillate once releases were introduced;
+the schedule's intent is stable and is the honest definition of what the baseline would do.
+
+Measured: `reset_actuator` costs 2.6 microseconds and is a no-op on an actuator that was never
+set, verified by a run whose trace is identical to one with no actuation at all.
+
+Regression guarded by `test_actuators_are_released_not_latched` and
+`test_baseline_setpoints_match_the_schedule_exactly` in `tests/test_runner.py`. Baseline is
+unchanged at 920.23 kWh, which is the invariant that proves the fix did not move the yardstick.
+
+### Fix prompt (as executed)
 
 ```
 Fix the actuator latch in ecoloop/runner.py.

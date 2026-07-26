@@ -136,10 +136,81 @@ def test_baseline_shape_and_comfort():
     )
 
 
+def test_actuators_are_released_not_latched():
+    """Regression for the worst bug found so far.
+
+    `Zone Temperature Control` actuators latch: a value written once holds until
+    reset_actuator() is called. The FR-2 deadband guard writes the heating setpoint only when
+    it needs to resolve a collision, so one correction on day 1 used to hold the building at
+    21 C every night for the rest of the week, costing 18.8% extra HVAC energy while looking
+    like a safety feature.
+
+    The fixed loop puts every actuator into an explicit state on every timestep, so the
+    unoccupied setback must still appear after the controller has written a heating value.
+    """
+    import os
+
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env")
+    if not os.environ.get("EPLUS_INSTALL_PATH"):
+        print("skip latch test: EPLUS_INSTALL_PATH not set")
+        return
+
+    import shutil
+
+    from ecoloop import runner, state
+
+    out = ROOT / "runs" / "_test_latch"
+    shutil.rmtree(out, ignore_errors=True)
+
+    def decide(snap):
+        # Collides with the occupied heating schedule (22.2), forcing the deadband guard to
+        # move heating. That single move is what used to latch.
+        for z in snap["zones"]:
+            state.stage_setpoint(z, cooling=22.5)
+
+    rep = runner.run(os.environ["EPLUS_INSTALL_PATH"], "models/base.idf", "models/weather.epw",
+                     str(out), mode="ai", decide=decide, cadence_minutes=60, log_to_db=False)
+    assert rep["exit_code"] == 0 and rep["errors"] == 0, rep
+
+    rows = [r for r in metrics.load_trace(out) if r["zone"] == "SPACE1-1"]
+    seen = sorted({r["heating_setpoint_c"] for r in rows})
+    setback = 16.7
+    assert setback in seen, (
+        f"heating setpoints seen: {seen}. The unoccupied setback {setback} never returns, "
+        "so an actuator is latched and the night setback is gone."
+    )
+    # And it must still be there in the last day, not just before the first override.
+    late = [r for r in rows if r["sim_time"].startswith("07-07")]
+    assert any(r["heating_setpoint_c"] == setback for r in late), (
+        "setback present early but absent on the final day: actuator latched partway through"
+    )
+    assert rep["actuator_releases"] > 0, "no actuator was ever released"
+    print(f"latch regression ok: heating setpoints {seen}, "
+          f"{rep['actuator_overrides']} overrides / {rep['actuator_releases']} releases")
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def test_baseline_setpoints_match_the_schedule_exactly():
+    """The strongest available statement that baseline is untouched: with the controller
+    attached in baseline mode, every logged setpoint equals the schedule's own value."""
+    if not (BASELINE / "trace.csv").exists():
+        return
+    rows = metrics.load_trace(BASELINE)
+    cool = sorted({r["cooling_setpoint_c"] for r in rows})
+    heat = sorted({r["heating_setpoint_c"] for r in rows})
+    assert cool == [23.9, 29.4], f"baseline cooling setpoints drifted: {cool}"
+    assert heat == [16.7, 22.2], f"baseline heating setpoints drifted: {heat}"
+    print(f"baseline untouched ok: cooling {cool}, heating {heat}")
+
+
 if __name__ == "__main__":
     test_stamp()
     test_baseline_never_actuates()
     test_baseline_shape_and_comfort()
     test_facility_energy_not_multiplied_by_zone_count()
     test_energy_reconciles()
+    test_baseline_setpoints_match_the_schedule_exactly()
+    test_actuators_are_released_not_latched()
     print("all checks passed")
