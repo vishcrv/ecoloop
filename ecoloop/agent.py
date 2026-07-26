@@ -123,6 +123,21 @@ def to_gemini_tools(openai_tools: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------------------------
 # Providers. Each returns {"text": str, "tool_calls": [{"name":..., "args": {...}}]}
 # --------------------------------------------------------------------------------------------
+RATE_LIMIT_RETRIES = 5
+# Seconds to leave between provider requests. Cheaper to wait for the quota window than to
+# spend a request discovering it is closed: 60/5 RPM = 12s, plus a second of slack.
+MIN_REQUEST_INTERVAL_S = float(os.environ.get("LLM_MIN_INTERVAL_S", 13))
+_last_request = 0.0
+
+
+def _pace():
+    global _last_request
+    gap = MIN_REQUEST_INTERVAL_S - (time.monotonic() - _last_request)
+    if gap > 0:
+        time.sleep(gap)
+    _last_request = time.monotonic()
+
+
 def _retry_delay(response, default: float = 20.0) -> float:
     """Seconds Google asked us to wait, from the RetryInfo detail or the message text."""
     try:
@@ -144,15 +159,19 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
     }
     headers = {"x-goog-api-key": key, "content-type": "application/json"}
-    r = httpx.post(url, json=body, timeout=timeout, headers=headers)
-    if r.status_code == 429:
-        # 169 decisions per run against a free tier will hit the per-minute limit. Google
-        # returns the wait it wants in the error body, so honour it once rather than counting
-        # a rate limit as a model failure and degrading the run over it.
-        wait = min(_retry_delay(r), 65.0)
-        print(f"[llm] rate limited, waiting {wait:.0f}s", flush=True)
-        time.sleep(wait)
+    # The free tier allows 5 requests a minute and a run makes 169 of them, so 429 is the
+    # expected case rather than an error. Google returns the wait it wants; honour it and
+    # keep trying. One retry was not enough: the retry itself lands inside the same minute
+    # window, and three refusals in a row would degrade the run over a queue, not a fault.
+    for attempt in range(RATE_LIMIT_RETRIES):
+        _pace()
         r = httpx.post(url, json=body, timeout=timeout, headers=headers)
+        if r.status_code != 429:
+            break
+        wait = min(_retry_delay(r), 65.0)
+        print(f"[llm] rate limited ({attempt + 1}/{RATE_LIMIT_RETRIES}), waiting {wait:.0f}s",
+              flush=True)
+        time.sleep(wait)
     if r.status_code != 200:
         raise LLMError(f"gemini {r.status_code}: {r.text[:400]}")
     data = r.json()
