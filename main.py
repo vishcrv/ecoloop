@@ -51,6 +51,11 @@ def main():
     b.add_argument("run_id", type=int)
     b.add_argument("baseline_run_id", type=int)
 
+    a = sub.add_parser("actions", help="print a run's decision log (the FR-3 audit trail)")
+    a.add_argument("run_id", type=int)
+    a.add_argument("--limit", type=int, default=12)
+    a.add_argument("--source", default="llm", help="llm | fallback | all")
+
     d = sub.add_parser("dashboard", help="write the savings dashboard as one HTML file")
     d.add_argument("run_dir")
     d.add_argument("--against", required=True, help="baseline run directory")
@@ -65,6 +70,34 @@ def main():
         n = db.backfill_deltas(args.run_id, args.baseline_run_id)
         print(f"updated {n} action rows in run {args.run_id} against baseline "
               f"{args.baseline_run_id}")
+        return
+
+    if args.command == "actions":
+        # Exists so the audit trail can be shown without a sqlite3 CLI, which is not on a
+        # stock Windows box and would fail live in a demo.
+        from ecoloop import db
+
+        where = "run_id=?"
+        params = [args.run_id]
+        if args.source != "all":
+            where += " AND action_source=?"
+            params.append(args.source)
+        rows = db.connect().execute(
+            f"SELECT timestamp, zone, proposed_cooling, applied_cooling, was_clamped,"
+            f" action_source, reason FROM actions WHERE {where} ORDER BY id LIMIT ?",
+            (*params, args.limit)).fetchall()
+        if not rows:
+            print(f"no actions for run {args.run_id} (source={args.source})")
+            return
+        print(f"{'sim time':<13}{'zone':<10}{'asked':>7}{'applied':>9}{'clamp':>7}  reason")
+        print("-" * 118)
+        for r in rows:
+            ask = "  -  " if r["proposed_cooling"] is None else f"{r['proposed_cooling']:5.1f}"
+            got = "  -  " if r["applied_cooling"] is None else f"{r['applied_cooling']:5.1f}"
+            print(f"{r['timestamp']:<13}{r['zone']:<10}{ask:>7}{got:>9}"
+                  f"{('YES' if r['was_clamped'] else 'no'):>7}  {r['reason'][:62]}")
+        print(f"\n{len(rows)} shown. `reason` is NOT NULL in the schema: an action the model "
+              f"cannot justify is never written.")
         return
 
     if args.command == "dashboard":
