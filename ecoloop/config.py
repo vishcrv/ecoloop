@@ -53,6 +53,11 @@ SAFE_HEAT_C = _f("SAFE_HEAT_C", 22.2)
 # entire per-timestep budget. See docs/architecture.md.
 CADENCE_MINUTES = int(os.environ.get("LLM_CADENCE_MINUTES", 60))
 
+# ECOLOOP_VERBOSE=1 prints the payload EnergyPlus hands the model, the tool calls that come
+# back with their reasons, and each actuator write. Off by default because it is ~25 lines per
+# decision; on, it is the only view of the loop that a demo recording can actually point at.
+VERBOSE = os.environ.get("ECOLOOP_VERBOSE", "").strip().lower() in ("1", "true", "yes", "on")
+
 # --- Storage ---------------------------------------------------------------------------------
 SQLITE_PATH = os.environ.get("SQLITE_DB_PATH", "./ecoloop.db")
 

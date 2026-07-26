@@ -7,6 +7,7 @@
 
 import argparse
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -14,6 +15,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# httpx logs a line per request and the MCP server one per tool call, both at INFO. At 85
+# decisions that is several hundred lines of "HTTP/1.1 200 OK" burying the actual run output.
+# Warnings and errors still come through.
+for _noisy in ("httpx", "mcp.server.lowlevel.server", "mcp.server.streamable_http",
+               "mcp.server.streamable_http_manager", "sse_starlette", "uvicorn.access"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
 def require(name: str) -> str:
@@ -87,6 +95,7 @@ def main():
     from ecoloop import runner
 
     out = args.out or f"runs/{args.mode}_{time.strftime('%Y%m%d_%H%M%S')}"
+    cadence = args.cadence or int(os.environ.get("LLM_CADENCE_MINUTES", 60))
 
     decide, agent = None, None
     if args.mode == "ai":
@@ -99,7 +108,7 @@ def main():
         port = int(os.environ.get("MCP_PORT", 8765))
         mcp_server.serve(port=port)
         client = mcp_client.SyncMCPClient(f"http://127.0.0.1:{port}/mcp").connect()
-        agent = Agent(client)
+        agent = Agent(client, cadence_minutes=cadence)
         decide = agent.decide
         print(f"[agent] {agent.provider}/{agent.model}, {len(agent.tools)} tools", flush=True)
 
@@ -110,7 +119,7 @@ def main():
         out_dir=out,
         mode=args.mode,
         decide=decide,
-        cadence_minutes=args.cadence or int(os.environ.get("LLM_CADENCE_MINUTES", 60)),
+        cadence_minutes=cadence,
     )
     if agent is not None:
         report.update(agent.report())

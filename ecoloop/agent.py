@@ -36,7 +36,9 @@ except ImportError:
     pass
 
 from ecoloop import safety, state
-from ecoloop.config import CADENCE_MINUTES, comfort_band, setpoint_bounds
+from ecoloop.config import CADENCE_MINUTES, VERBOSE, comfort_band, setpoint_bounds
+
+BAR = "=" * 78
 
 SYSTEM_PROMPT = """You are the supervisory controller for a five-zone office building running \
 in a live EnergyPlus simulation. You are called once per simulated hour. The setpoints you send \
@@ -288,7 +290,8 @@ def call_ollama(system: str, user: str, tools: list[dict], model: str, timeout: 
 # --------------------------------------------------------------------------------------------
 # Prompt payload
 # --------------------------------------------------------------------------------------------
-def render_state(snapshot: dict, last_sent: dict | None = None) -> str:
+def render_state(snapshot: dict, last_sent: dict | None = None,
+                 cadence_minutes: int | None = None) -> str:
     """Compact rendering of the snapshot.
 
     This string is sent 169 times per run, so it is a table rather than JSON: floats to one
@@ -327,12 +330,19 @@ def render_state(snapshot: dict, last_sent: dict | None = None) -> str:
         f"-{bounds['cooling_setpoint_max_c']} C",
         f"heating setpoint envelope: {bounds['heating_setpoint_min_c']}"
         f"-{bounds['heating_setpoint_max_c']} C",
-        f"your next decision is in {CADENCE_MINUTES} simulated minutes.",
+        # The real cadence, not the configured default. --cadence overrides it at runtime, and
+        # telling the model it decides again in an hour when it actually decides in four
+        # changes how far ahead it should be planning.
+        f"your next decision is in {cadence_minutes or CADENCE_MINUTES} simulated minutes.",
     ]
     return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------------------------
+def _fmt(v) -> str:
+    return "  -  " if v is None else f"{v:5.1f}"
+
+
 def _direction(prev: tuple, now: tuple, deadband: float = 0.4) -> int:
     """Which way the cooling setpoint just moved: +1 up, -1 down, 0 no meaningful move.
 
@@ -356,7 +366,7 @@ class Agent:
     MAX_CONSECUTIVE_FAILURES = 3
 
     def __init__(self, mcp_client, provider=None, model=None, api_key=None, timeout=None,
-                 zones=None):
+                 zones=None, cadence_minutes=None):
         self.client = mcp_client
         self.provider = (provider or os.environ.get("LLM_PROVIDER", "gemini")).lower()
         self.model = model or os.environ.get("LLM_MODEL", "gemini-2.0-flash")
@@ -365,6 +375,7 @@ class Agent:
         self.base_url = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
         self.ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
         self.zones = tuple(zones) if zones else None
+        self.cadence_minutes = cadence_minutes or CADENCE_MINUTES
 
         self.tools = self.client.tool_schemas()
         self.calls = 0
@@ -418,7 +429,12 @@ class Agent:
             # worth more than a run that keeps stalling on timeouts.
             return
 
-        user = render_state(snapshot, self.last_sent)
+        user = render_state(snapshot, self.last_sent, self.cadence_minutes)
+        if VERBOSE:
+            # This block is the demo's evidence that state moves from the simulation to the
+            # model. It prints the exact bytes sent, not a summary of them.
+            print(f"\n{BAR}\n  ENERGYPLUS  ->  LLM     sim clock {snapshot.get('sim_time')}"
+                  f"\n{BAR}\n{user}\n{'-' * 78}", flush=True)
         t0, paced0 = time.perf_counter(), paced_seconds()
         try:
             result = self._invoke(user)
@@ -433,6 +449,11 @@ class Agent:
         self.calls += 1
         self.last_text = result.get("text", "")
         calls = [c for c in result.get("tool_calls", []) if c.get("name") == "set_setpoint"]
+        if VERBOSE:
+            print(f"  LLM  ->  ENERGYPLUS   {self.model}   {self.latencies[-1]:.2f}s   "
+                  f"{len(calls)} tool call(s)", flush=True)
+            if not calls and result.get("text"):
+                print(f"      holding: {result['text'][:110]}", flush=True)
 
         if not calls:
             # A deliberate no-change is legitimate, but only if the model said something.
@@ -458,6 +479,14 @@ class Agent:
                 continue
             proposed += 1
             out = self.client.call("set_setpoint", args)
+            if VERBOSE:
+                if out.get("error"):
+                    print(f"      REJECTED {args.get('zone')}: {out['error']}", flush=True)
+                else:
+                    mark = "  CLAMPED" if out.get("was_clamped") else ""
+                    print(f"      {str(args.get('zone')):<9} "
+                          f"cool={_fmt(out.get('cooling'))} heat={_fmt(out.get('heating'))}"
+                          f"{mark}\n        reason: {args['reason'][:96]}", flush=True)
             if not out.get("error"):
                 applied += 1
                 zone = args.get("zone")

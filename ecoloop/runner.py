@@ -21,7 +21,8 @@ from pathlib import Path
 
 from ecoloop import safety
 from ecoloop import state as shared_state
-from ecoloop.config import COOL_MAX_C, COOL_MIN_C, SCHEDULE_COOL, SCHEDULE_HEAT, ZONES
+from ecoloop.config import (COOL_MAX_C, COOL_MIN_C, SCHEDULE_COOL, SCHEDULE_HEAT, VERBOSE,
+                            ZONES)
 
 # Facility electricity, summed from its three constituent meters rather than read from
 # Electricity:Facility directly. Two reasons, both found the hard way in Phase 0:
@@ -235,6 +236,13 @@ class ControlLoop:
         if self._last_applied.get(zone) == pair:
             return
         self._last_applied[zone] = pair
+        if VERBOSE:
+            # The third leg of the loop: what the plant received, on the timestep it received
+            # it. Printed only when the applied pair changes, not on all 672 timesteps.
+            cool_s = "  -  " if cooling is None else f"{cooling:5.1f}"
+            heat_s = "  -  " if heating is None else f"{heating:5.1f}"
+            print(f"  [actuator write] {sim_time}  {zone:<9} "
+                  f"cooling={cool_s} heating={heat_s}  -> EnergyPlus", flush=True)
         run_id = shared_state.run_id()
         if run_id is None:
             return
