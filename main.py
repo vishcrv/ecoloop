@@ -51,6 +51,15 @@ def main():
     b.add_argument("run_id", type=int)
     b.add_argument("baseline_run_id", type=int)
 
+    rp = sub.add_parser("replay", help="replay a finished run's decision loop from the audit "
+                                       "trail, at a speed you can film")
+    rp.add_argument("run_id", type=int)
+    rp.add_argument("--baseline-run-id", type=int, default=None,
+                    help="run whose setpoints give the schedule's own intent")
+    rp.add_argument("--speed", type=float, default=2.5, help="seconds between blocks")
+    rp.add_argument("--cadence", type=int, default=120)
+    rp.add_argument("--limit", type=int, default=None, help="stop after N decision points")
+
     a = sub.add_parser("actions", help="print a run's decision log (the FR-3 audit trail)")
     a.add_argument("run_id", type=int)
     a.add_argument("--limit", type=int, default=12)
@@ -70,6 +79,12 @@ def main():
         n = db.backfill_deltas(args.run_id, args.baseline_run_id)
         print(f"updated {n} action rows in run {args.run_id} against baseline "
               f"{args.baseline_run_id}")
+        return
+
+    if args.command == "replay":
+        from ecoloop import replay
+
+        replay.run(args.run_id, args.baseline_run_id, args.speed, args.cadence, args.limit)
         return
 
     if args.command == "actions":
