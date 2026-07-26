@@ -1,0 +1,17 @@
+{
+  "callbacks": 3942,
+  "logged_timesteps": 672,
+  "callback_median_ms": 0.0016,
+  "callback_max_ms": 0.371,
+  "callback_total_s": 0.033,
+  "errors": 0,
+  "actuator_route": "per_zone",
+  "actuator_probe": {
+    "per_zone_cooling": 414,
+    "per_zone_heating": 413,
+    "schedule_wide_cooling": 9
+  },
+  "exit_code": 0,
+  "wall_clock_s": 0.83,
+  "trace_csv": "runs\\phase0\\phase0_trace.csv"
+}
