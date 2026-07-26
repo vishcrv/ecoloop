@@ -154,6 +154,20 @@ def test_garbage_response(client):
     print("no-call handling ok: silence fails, an explained hold does not")
 
 
+def test_explicit_hold_is_a_decision_not_a_failure(client):
+    """Llama signals "leave this zone alone" by calling set_setpoint with both setpoints
+    null, not by staying silent. Treating that as a failed decision would degrade the run
+    every time the building was already comfortable."""
+    a = _fresh_agent(client, lambda _u: {"text": "", "tool_calls": [
+        {"name": "set_setpoint", "args": {"zone": z, "cooling": None, "heating": None,
+                                          "reason": "in band, holding"}}
+        for z in SNAPSHOT["zones"]]})
+    a.decide(SNAPSHOT)
+    assert a.failures == 0, a.report()
+    assert not state.get_pending(), "a hold must not stage a setpoint"
+    print("explicit hold ok: no fallback, no staged setpoint, no strike")
+
+
 def test_blank_reason_is_not_written(client):
     a = _fresh_agent(client, lambda _u: {"text": "", "tool_calls": [
         {"name": "set_setpoint", "args": {"zone": "SPACE1-1", "cooling": 24.5, "reason": ""}}]})
@@ -231,6 +245,7 @@ if __name__ == "__main__":
         test_provider_raises(client)
         test_provider_hangs(client)
         test_garbage_response(client)
+        test_explicit_hold_is_a_decision_not_a_failure(client)
         test_blank_reason_is_not_written(client)
         test_three_strikes_stops_calling_the_model(client)
         test_recovery_resets_the_counter(client)

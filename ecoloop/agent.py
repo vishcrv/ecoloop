@@ -382,19 +382,34 @@ class Agent:
             self._on_failure(snapshot, "no tool call and no explanation")
             return
 
-        applied = 0
+        applied, proposed, unjustified = 0, 0, 0
         for call in calls:
             args = dict(call.get("args") or {})
             if not args.get("reason"):
-                continue  # the tool would reject it anyway; skip rather than send a blank
+                # The tool would reject it anyway; drop it rather than send a blank. Counted,
+                # because an unexplained proposal is a failed decision, not a decision to hold.
+                unjustified += 1
+                continue
+            if args.get("cooling") is None and args.get("heating") is None:
+                # Llama says "no change" by calling the tool with both setpoints null rather
+                # than by not calling it. That is a decision, not a malformed call, so it is
+                # dropped here instead of being sent to be rejected five times a decision.
+                continue
+            proposed += 1
             out = self.client.call("set_setpoint", args)
             if not out.get("error"):
                 applied += 1
 
         if applied:
             self.consecutive_failures = 0
+        elif proposed or unjustified:
+            self._on_failure(snapshot, f"{proposed} proposals rejected, "
+                                       f"{unjustified} sent without a reason")
         else:
-            self._on_failure(snapshot, "every proposed setpoint was rejected")
+            # Every call was an explicit hold. Degrading over a model that correctly decided
+            # to change nothing would be the fallback causing the disruption it exists to
+            # prevent.
+            self.consecutive_failures = 0
 
     def _on_failure(self, snapshot: dict, why: str):
         self.failures += 1
