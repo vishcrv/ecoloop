@@ -2,3 +2,8 @@
 # sys.path at runtime from EPLUS_INSTALL_PATH.
 python-dotenv>=1.0
 mcp>=1.28
+# httpx arrives with mcp; named here because agent.py calls the LLM provider through it.
+httpx>=0.27
+# Verify TLS against the OS certificate store. Required behind a TLS-inspecting proxy, where
+# certifi's bundle cannot chain the certificate and every provider call fails. Optional.
+truststore>=0.9

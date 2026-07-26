@@ -23,6 +23,17 @@ import time
 
 import httpx
 
+try:
+    # This machine sits behind a TLS-inspecting proxy, so the certificate chain validates
+    # against the Windows certificate store but not against certifi's bundle, and every
+    # provider call died with CERTIFICATE_VERIFY_FAILED. truststore hands verification to the
+    # OS. Optional: on a machine without the proxy, certifi already works.
+    import truststore
+
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
 from ecoloop import safety, state
 from ecoloop.config import CADENCE_MINUTES, comfort_band, setpoint_bounds
 
@@ -112,6 +123,17 @@ def to_gemini_tools(openai_tools: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------------------------
 # Providers. Each returns {"text": str, "tool_calls": [{"name":..., "args": {...}}]}
 # --------------------------------------------------------------------------------------------
+def _retry_delay(response, default: float = 20.0) -> float:
+    """Seconds Google asked us to wait, from the RetryInfo detail or the message text."""
+    try:
+        for d in response.json()["error"].get("details", []):
+            if d.get("@type", "").endswith("RetryInfo"):
+                return float(str(d.get("retryDelay", "")).rstrip("s") or default)
+    except (ValueError, KeyError, TypeError):
+        pass
+    return default
+
+
 def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
                 timeout: float) -> dict:
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
@@ -121,8 +143,16 @@ def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
         "tools": to_gemini_tools(tools),
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
     }
-    r = httpx.post(url, json=body, timeout=timeout,
-                   headers={"x-goog-api-key": key, "content-type": "application/json"})
+    headers = {"x-goog-api-key": key, "content-type": "application/json"}
+    r = httpx.post(url, json=body, timeout=timeout, headers=headers)
+    if r.status_code == 429:
+        # 169 decisions per run against a free tier will hit the per-minute limit. Google
+        # returns the wait it wants in the error body, so honour it once rather than counting
+        # a rate limit as a model failure and degrading the run over it.
+        wait = min(_retry_delay(r), 65.0)
+        print(f"[llm] rate limited, waiting {wait:.0f}s", flush=True)
+        time.sleep(wait)
+        r = httpx.post(url, json=body, timeout=timeout, headers=headers)
     if r.status_code != 200:
         raise LLMError(f"gemini {r.status_code}: {r.text[:400]}")
     data = r.json()
