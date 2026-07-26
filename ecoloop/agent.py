@@ -1,0 +1,362 @@
+"""FR-1 — the LLM supervisor, plus the FR-2 degradation path around it.
+
+Provider support is deliberately three small functions rather than a class hierarchy, because
+the only thing that differs is request shape. `LLM_PROVIDER` switches between them.
+
+  gemini   Google Generative Language API
+  openai   any OpenAI-compatible endpoint (Groq, Together, OpenRouter, vLLM)
+  ollama   local Ollama
+
+NOTE ON THE HACKATHON REQUIREMENT: the problem statement asks for an open-source LLM. Gemini is
+proprietary, so a submission run driven by it does not meet that requirement. The provider layer
+exists so switching to Llama 3.3 via Groq, or a local Ollama model, is a change to two lines in
+`.env` and nothing else. See docs/architecture.md.
+
+The agent never talks to EnergyPlus. It reads state and proposes setpoints through MCP tools;
+the tool clamps and stages, and the EnergyPlus callback writes. Every failure mode here degrades
+to a safe setpoint rather than to no write at all.
+"""
+
+import json
+import os
+import time
+
+import httpx
+
+from ecoloop import safety, state
+from ecoloop.config import CADENCE_MINUTES, comfort_band, setpoint_bounds
+
+SYSTEM_PROMPT = """You are the supervisory controller for a five-zone office building, running \
+against a live EnergyPlus simulation. You are called once per simulated hour and set thermostat \
+setpoints that stay in force until your next call.
+
+Objectives, in priority order:
+1. Keep occupied zones inside the comfort band. An empty zone has no comfort requirement.
+2. Minimise HVAC electricity. Lights and plug loads are fixed and not yours to control.
+3. Prefer shifting load away from hot afternoon hours when you can do it without cost.
+
+How this building behaves:
+- Occupied hours are roughly 06:00-20:00 on weekdays. Occupancy is in the state payload; trust \
+it over the clock.
+- The building has real thermal mass. Cooling a zone before arrivals costs less than cooling it \
+during a hot afternoon, and the effect persists for a few hours.
+- Setpoints you do not send stay as the building's own schedule left them.
+- A wide band when nobody is present is free money. A wide band during occupied hours trades \
+comfort for energy, so widen deliberately, not reflexively.
+
+Hard rules:
+- Every set_setpoint call needs a one-line `reason` stating why, in plain language. A call \
+without one is rejected.
+- Your proposals pass a deterministic validator before reaching the building. If the result says \
+was_clamped, you proposed outside the safe envelope: correct it next time rather than repeating \
+it.
+- Do not set a cooling setpoint below the envelope minimum to "cool faster". It will be clamped \
+and it wastes energy.
+
+Call set_setpoint for each zone that should change. If nothing should change, say so in one \
+sentence and call nothing."""
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------------------------------
+# Schema conversion
+# --------------------------------------------------------------------------------------------
+_DROP = {"title", "default", "$schema", "additionalProperties", "examples"}
+
+
+def sanitize_schema(schema: dict) -> dict:
+    """Turn FastMCP's JSON Schema into the OpenAPI subset Gemini accepts.
+
+    FastMCP derives schemas from type hints, so `float | None` becomes
+    `anyOf: [{type: number}, {type: null}]` with a `title` and a `default`. Gemini rejects the
+    unknown keys and cannot read the anyOf, so an optional argument has to be collapsed to its
+    non-null type and simply left out of `required`.
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    out = {k: v for k, v in schema.items() if k not in _DROP}
+
+    if "anyOf" in out:
+        variants = [v for v in out.pop("anyOf") if v.get("type") != "null"]
+        if variants:
+            merged = sanitize_schema(variants[0])
+            merged.update({k: v for k, v in out.items() if k != "anyOf"})
+            return merged
+
+    if "properties" in out:
+        out["properties"] = {k: sanitize_schema(v) for k, v in out["properties"].items()}
+    if "items" in out:
+        out["items"] = sanitize_schema(out["items"])
+    return out
+
+
+def to_gemini_tools(openai_tools: list[dict]) -> list[dict]:
+    decls = []
+    for t in openai_tools:
+        fn = t["function"]
+        params = sanitize_schema(fn.get("parameters") or {})
+        params.setdefault("type", "object")
+        params.setdefault("properties", {})
+        decls.append({
+            "name": fn["name"],
+            "description": (fn.get("description") or "").strip()[:1024],
+            "parameters": params,
+        })
+    return [{"function_declarations": decls}]
+
+
+# --------------------------------------------------------------------------------------------
+# Providers. Each returns {"text": str, "tool_calls": [{"name":..., "args": {...}}]}
+# --------------------------------------------------------------------------------------------
+def call_gemini(system: str, user: str, tools: list[dict], model: str, key: str,
+                timeout: float) -> dict:
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "tools": to_gemini_tools(tools),
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
+    }
+    r = httpx.post(url, json=body, timeout=timeout,
+                   headers={"x-goog-api-key": key, "content-type": "application/json"})
+    if r.status_code != 200:
+        raise LLMError(f"gemini {r.status_code}: {r.text[:400]}")
+    data = r.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise LLMError(f"gemini returned no candidates: {json.dumps(data)[:300]}")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    calls, text = [], []
+    for p in parts:
+        if "functionCall" in p:
+            fc = p["functionCall"]
+            calls.append({"name": fc.get("name"), "args": fc.get("args") or {}})
+        elif "text" in p:
+            text.append(p["text"])
+    return {"text": "\n".join(text).strip(), "tool_calls": calls}
+
+
+def call_openai_compatible(system: str, user: str, tools: list[dict], model: str, key: str,
+                           timeout: float, base_url: str) -> dict:
+    r = httpx.post(
+        f"{base_url.rstrip('/')}/chat/completions",
+        json={
+            "model": model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+            "tools": tools,
+            "temperature": 0.2,
+        },
+        timeout=timeout,
+        headers={"Authorization": f"Bearer {key}", "content-type": "application/json"},
+    )
+    if r.status_code != 200:
+        raise LLMError(f"{base_url} {r.status_code}: {r.text[:400]}")
+    msg = r.json()["choices"][0]["message"]
+    calls = []
+    for tc in msg.get("tool_calls") or []:
+        fn = tc["function"]
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"malformed tool arguments: {fn.get('arguments')!r}") from exc
+        calls.append({"name": fn["name"], "args": args})
+    return {"text": (msg.get("content") or "").strip(), "tool_calls": calls}
+
+
+def call_ollama(system: str, user: str, tools: list[dict], model: str, timeout: float,
+                host: str) -> dict:
+    r = httpx.post(
+        f"{host.rstrip('/')}/api/chat",
+        json={
+            "model": model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+            "tools": tools,
+            "stream": False,
+            "options": {"temperature": 0.2},
+        },
+        timeout=timeout,
+    )
+    if r.status_code != 200:
+        raise LLMError(f"ollama {r.status_code}: {r.text[:400]}")
+    msg = r.json().get("message", {})
+    calls = [{"name": tc["function"]["name"], "args": tc["function"].get("arguments") or {}}
+             for tc in msg.get("tool_calls") or []]
+    return {"text": (msg.get("content") or "").strip(), "tool_calls": calls}
+
+
+# --------------------------------------------------------------------------------------------
+# Prompt payload
+# --------------------------------------------------------------------------------------------
+def render_state(snapshot: dict) -> str:
+    """Compact rendering of the snapshot.
+
+    This string is sent 169 times per run, so it is a table rather than JSON: floats to one
+    decimal, no repeated keys, no punctuation the model has to parse past. The full structured
+    payload is still available to the model through the get_state tool if it wants it.
+    """
+    band = comfort_band()
+    bounds = setpoint_bounds()
+    lines = [
+        f"sim time: {snapshot.get('sim_time')}   outdoor: "
+        f"{snapshot.get('outdoor_temp_c', 0):.1f} C",
+        f"facility power this timestep: {snapshot.get('facility_electricity_j', 0) / 3.6e6:.2f} "
+        f"kWh, of which HVAC {snapshot.get('hvac_electricity_j', 0) / 3.6e6:.2f} kWh",
+        f"building schedule right now: cooling {snapshot.get('schedule_cooling_c')} C, "
+        f"heating {snapshot.get('schedule_heating_c')} C",
+        "",
+        "zone       temp  occupants  cooling_sp  heating_sp",
+    ]
+    for z, d in snapshot.get("zones", {}).items():
+        lines.append(
+            f"{z:<10} {d['temp']:5.1f} {d['occupants']:10.0f} {d['cool_sp']:11.1f} "
+            f"{d['heat_sp']:11.1f}"
+        )
+    lines += [
+        "",
+        f"comfort band (occupied only): {band['min']}-{band['max']} C",
+        f"cooling setpoint envelope: {bounds['cooling_setpoint_min_c']}"
+        f"-{bounds['cooling_setpoint_max_c']} C",
+        f"heating setpoint envelope: {bounds['heating_setpoint_min_c']}"
+        f"-{bounds['heating_setpoint_max_c']} C",
+        f"your next decision is in {CADENCE_MINUTES} simulated minutes.",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------------
+class Agent:
+    """Called by the control loop on the supervisory cadence.
+
+    Everything about this class is arranged so that a failure produces a safe setpoint rather
+    than an exception or, worse, silence. Three consecutive failures give up on the model for
+    the rest of the run.
+    """
+
+    MAX_CONSECUTIVE_FAILURES = 3
+
+    def __init__(self, mcp_client, provider=None, model=None, api_key=None, timeout=None,
+                 zones=None):
+        self.client = mcp_client
+        self.provider = (provider or os.environ.get("LLM_PROVIDER", "gemini")).lower()
+        self.model = model or os.environ.get("LLM_MODEL", "gemini-2.0-flash")
+        self.api_key = api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")
+        self.timeout = float(timeout or os.environ.get("LLM_TIMEOUT_S", 30))
+        self.base_url = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+        self.ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        self.zones = tuple(zones) if zones else None
+
+        self.tools = self.client.tool_schemas()
+        self.calls = 0
+        self.failures = 0
+        self.consecutive_failures = 0
+        self.degraded = False
+        self.latencies: list[float] = []
+        self.last_text = ""
+
+        if self.provider in ("gemini", "openai", "groq", "together") and not self.api_key:
+            raise SystemExit(
+                f"LLM_PROVIDER={self.provider} needs LLM_API_KEY. Set it in .env, or use "
+                "LLM_PROVIDER=ollama for a local model."
+            )
+
+    # -- provider dispatch ---------------------------------------------------------------
+    def _invoke(self, user: str) -> dict:
+        if self.provider == "gemini":
+            return call_gemini(SYSTEM_PROMPT, user, self.tools, self.model, self.api_key,
+                               self.timeout)
+        if self.provider == "ollama":
+            return call_ollama(SYSTEM_PROMPT, user, self.tools, self.model, self.timeout,
+                               self.ollama_host)
+        return call_openai_compatible(SYSTEM_PROMPT, user, self.tools, self.model,
+                                      self.api_key, self.timeout, self.base_url)
+
+    # -- degradation ---------------------------------------------------------------------
+    def _apply_safe_default(self, snapshot: dict, why: str):
+        """FR-2: never a silent no-write. Falls back to the baseline schedule's own occupied
+        values, so a total agent failure degrades to the behaviour being benchmarked against."""
+        state.set_action_source("fallback")
+        default = safety.safe_default()
+        for zone in snapshot.get("zones", {}):
+            self.client.call("set_setpoint", {
+                "zone": zone,
+                "cooling": default.cooling,
+                "heating": default.heating,
+                "reason": f"safe default applied: {why}",
+            })
+        state.set_action_source("llm")
+
+    # -- the entry point the control loop calls ------------------------------------------
+    def decide(self, snapshot: dict):
+        if self.degraded:
+            # Already given up on the model. Hold the safe default rather than retrying a
+            # provider that has failed three times in a row; a completed degraded run is
+            # worth more than a run that keeps stalling on timeouts.
+            return
+
+        user = render_state(snapshot)
+        t0 = time.perf_counter()
+        try:
+            result = self._invoke(user)
+        except Exception as exc:  # noqa: BLE001 - every failure degrades, none propagate
+            self._on_failure(snapshot, f"{type(exc).__name__}: {exc}")
+            return
+        finally:
+            self.latencies.append(time.perf_counter() - t0)
+
+        self.calls += 1
+        self.last_text = result.get("text", "")
+        calls = [c for c in result.get("tool_calls", []) if c.get("name") == "set_setpoint"]
+
+        if not calls:
+            # A deliberate no-change is legitimate, but only if the model said something.
+            # Silence with no tool call is a failure, not a decision.
+            if result.get("text"):
+                self.consecutive_failures = 0
+                return
+            self._on_failure(snapshot, "no tool call and no explanation")
+            return
+
+        applied = 0
+        for call in calls:
+            args = dict(call.get("args") or {})
+            if not args.get("reason"):
+                continue  # the tool would reject it anyway; skip rather than send a blank
+            out = self.client.call("set_setpoint", args)
+            if not out.get("error"):
+                applied += 1
+
+        if applied:
+            self.consecutive_failures = 0
+        else:
+            self._on_failure(snapshot, "every proposed setpoint was rejected")
+
+    def _on_failure(self, snapshot: dict, why: str):
+        self.failures += 1
+        self.consecutive_failures += 1
+        print(f"[agent failure {self.consecutive_failures}] {why}", flush=True)
+        self._apply_safe_default(snapshot, why)
+        if self.consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
+            self.degraded = True
+            print(
+                f"[agent degraded] {self.consecutive_failures} consecutive failures; "
+                "falling back to rule-based control for the rest of the run",
+                flush=True,
+            )
+
+    def report(self) -> dict:
+        lat = sorted(self.latencies)
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "llm_calls": self.calls,
+            "llm_failures": self.failures,
+            "degraded_to_rule_based": self.degraded,
+            "llm_median_s": round(lat[len(lat) // 2], 3) if lat else 0.0,
+            "llm_max_s": round(lat[-1], 3) if lat else 0.0,
+        }

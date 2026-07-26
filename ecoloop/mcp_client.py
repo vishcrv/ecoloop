@@ -77,10 +77,18 @@ class SyncMCPClient:
     def call(self, name: str, arguments: dict) -> dict:
         """Blocking tool call. Raises on transport failure; tool-level errors come back as
         content the caller (and the LLM) can read."""
+        if self._session is None:
+            raise RuntimeError("call() before connect(): no MCP session")
         fut = asyncio.run_coroutine_threadsafe(
             self._session.call_tool(name, arguments), self._loop
         )
-        result = fut.result(timeout=self.timeout)
+        try:
+            result = fut.result(timeout=self.timeout)
+        except TimeoutError:
+            # Without this the coroutine keeps running on the loop thread and its eventual
+            # result lands nowhere, holding the session busy for every later call.
+            fut.cancel()
+            raise
         if getattr(result, "structuredContent", None):
             payload = result.structuredContent
             # FastMCP wraps non-dict returns; unwrap the common single-key case.

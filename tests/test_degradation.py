@@ -1,0 +1,242 @@
+"""Phase 3: the agent fails in every way a network-attached LLM can, and the building stays safe.
+
+No LLM and no EnergyPlus. The provider call is monkeypatched to raise, hang past the timeout,
+answer with prose and no tool call, and propose a setpoint with a blank reason. In all four the
+plant must still receive a valid pair, tagged `fallback`, and three in a row must give up on the
+model rather than keep stalling the run.
+
+Run: .venv/Scripts/python tests/test_degradation.py
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+_tmp = Path(tempfile.mkdtemp(prefix="ecoloop_degrade_"))
+os.environ["SQLITE_DB_PATH"] = str(_tmp / "t.db")
+os.environ.setdefault("LLM_API_KEY", "test-key-not-used")
+
+from ecoloop import agent as agent_mod, db, mcp_server, safety, state  # noqa: E402
+from ecoloop.mcp_client import SyncMCPClient  # noqa: E402
+
+PORT = 8801
+SNAPSHOT = {
+    "sim_time": "07-01 09:00",
+    "outdoor_temp_c": 30.5,
+    "facility_electricity_j": 5.4e6,
+    "hvac_electricity_j": 1.8e6,
+    "schedule_cooling_c": 23.9,
+    "schedule_heating_c": 22.2,
+    "zones": {
+        "SPACE1-1": {"temp": 24.2, "occupants": 11.0, "cool_sp": 23.9, "heat_sp": 22.2},
+        "SPACE2-1": {"temp": 23.1, "occupants": 0.0, "cool_sp": 23.9, "heat_sp": 22.2},
+    },
+}
+
+
+# ---------------------------------------------------------------------------------------
+# Schema conversion. Gemini rejects the keys FastMCP emits, so this runs before any request.
+# ---------------------------------------------------------------------------------------
+def test_schema_sanitizer():
+    raw = {
+        "type": "object",
+        "title": "set_setpointArguments",
+        "properties": {
+            "zone": {"type": "string", "title": "Zone"},
+            "reason": {"type": "string", "title": "Reason"},
+            "cooling": {
+                "anyOf": [{"type": "number"}, {"type": "null"}],
+                "default": None,
+                "title": "Cooling",
+            },
+        },
+        "required": ["zone", "reason"],
+    }
+    out = agent_mod.sanitize_schema(raw)
+    assert "title" not in out, out
+    cooling = out["properties"]["cooling"]
+    assert cooling == {"type": "number"}, cooling
+    assert out["required"] == ["zone", "reason"]
+
+    def scan(node):
+        """Nothing Gemini rejects may survive anywhere in the tree."""
+        if isinstance(node, dict):
+            for bad in ("anyOf", "title", "default", "$schema", "additionalProperties"):
+                assert bad not in node, (bad, node)
+            for v in node.values():
+                scan(v)
+        elif isinstance(node, list):
+            for v in node:
+                scan(v)
+
+    scan(out)
+    print("schema sanitizer ok: anyOf flattened, title/default stripped")
+
+
+def test_gemini_tool_shape(client):
+    tools = agent_mod.to_gemini_tools(client.tool_schemas())
+    assert len(tools) == 1 and "function_declarations" in tools[0]
+    decls = {d["name"]: d for d in tools[0]["function_declarations"]}
+    assert {"get_state", "set_setpoint"} <= set(decls), sorted(decls)
+    sp = decls["set_setpoint"]
+    assert sp["parameters"]["properties"]["cooling"]["type"] == "number"
+    assert "reason" in sp["parameters"]["required"], sp
+    assert sp["description"], "a declaration with no description gets called at random"
+    print(f"gemini declarations ok: {sorted(decls)}")
+
+
+def test_prompt_payload_is_compact(client):
+    text = agent_mod.render_state(SNAPSHOT)
+    assert "SPACE1-1" in text and "24.2" in text
+    assert "21.0-25.0" in text, text  # the comfort band the model is judged against
+    # 169 of these per run, so an unbounded blob is a real cost, not a style opinion.
+    assert len(text) < 1200, len(text)
+    print(f"prompt payload ok: {len(text)} chars, {len(text.splitlines())} lines")
+
+
+# ---------------------------------------------------------------------------------------
+# Degradation
+# ---------------------------------------------------------------------------------------
+def _fresh_agent(client, invoke):
+    state.reset(run_id=db.start_run("ai", "i", "w"))
+    state.update_snapshot(SNAPSHOT)
+    a = agent_mod.Agent(client, provider="gemini", model="test", api_key="k", timeout=0.5)
+    a._invoke = invoke
+    return a
+
+
+def _applied(a):
+    """What the plant would be told, read back from the shared state the E+ thread reads."""
+    return state.get_pending()
+
+
+def test_provider_raises(client):
+    a = _fresh_agent(client, lambda _u: (_ for _ in ()).throw(agent_mod.LLMError("500 boom")))
+    a.decide(SNAPSHOT)
+    pending = _applied(a)
+    d = safety.safe_default()
+    assert set(pending) == set(SNAPSHOT["zones"]), pending
+    for zone, v in pending.items():
+        assert (v["cooling"], v["heating"]) == (d.cooling, d.heating), (zone, v)
+    assert a.failures == 1 and not a.degraded
+    print(f"raise ok: every zone fell back to {d.cooling}/{d.heating} C")
+
+
+def test_provider_hangs(client):
+    def hang(_u):
+        time.sleep(0.2)
+        raise TimeoutError("read timeout")
+
+    a = _fresh_agent(client, hang)
+    a.decide(SNAPSHOT)
+    assert a.failures == 1, a.report()
+    assert _applied(a), "a timeout must still leave a setpoint staged"
+    print("timeout ok: fallback staged, run continues")
+
+
+def test_garbage_response(client):
+    """Prose with no tool call is a decision only if the model actually said something;
+    an empty answer with no call is a failure."""
+    a = _fresh_agent(client, lambda _u: {"text": "", "tool_calls": []})
+    a.decide(SNAPSHOT)
+    assert a.failures == 1, a.report()
+
+    b = _fresh_agent(client, lambda _u: {"text": "Zones are inside band, holding.",
+                                         "tool_calls": []})
+    b.decide(SNAPSHOT)
+    assert b.failures == 0, b.report()
+    assert b.consecutive_failures == 0
+    print("no-call handling ok: silence fails, an explained hold does not")
+
+
+def test_blank_reason_is_not_written(client):
+    a = _fresh_agent(client, lambda _u: {"text": "", "tool_calls": [
+        {"name": "set_setpoint", "args": {"zone": "SPACE1-1", "cooling": 24.5, "reason": ""}}]})
+    a.decide(SNAPSHOT)
+    # FR-3: an action nobody can justify is not an action. It degrades instead.
+    assert a.failures == 1, a.report()
+    row = db.connect().execute(
+        "SELECT COUNT(*) c FROM actions WHERE run_id=? AND (reason IS NULL OR TRIM(reason)='')",
+        (state.run_id(),)).fetchone()
+    assert row["c"] == 0, "a blank reason reached the audit trail"
+    print("blank reason ok: rejected, fallback logged with a real reason instead")
+
+
+def test_three_strikes_stops_calling_the_model(client):
+    calls = []
+
+    def boom(_u):
+        calls.append(1)
+        raise agent_mod.LLMError("provider down")
+
+    a = _fresh_agent(client, boom)
+    for _ in range(6):
+        a.decide(SNAPSHOT)
+    assert a.degraded is True
+    assert len(calls) == 3, f"kept calling a dead provider {len(calls)} times"
+    assert a.report()["degraded_to_rule_based"] is True
+    print(f"three strikes ok: {len(calls)} attempts then degraded for the rest of the run")
+
+
+def test_recovery_resets_the_counter(client):
+    outcomes = iter([
+        agent_mod.LLMError("blip"),
+        agent_mod.LLMError("blip"),
+        {"text": "ok", "tool_calls": [{"name": "set_setpoint", "args": {
+            "zone": "SPACE1-1", "cooling": 24.5, "reason": "zone is warm and occupied"}}]},
+        agent_mod.LLMError("blip"),
+    ])
+
+    def flaky(_u):
+        nxt = next(outcomes)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    a = _fresh_agent(client, flaky)
+    for _ in range(4):
+        a.decide(SNAPSHOT)
+    # Two blips, a success, then a third blip must NOT count as three in a row.
+    assert not a.degraded, a.report()
+    assert a.consecutive_failures == 1, a.consecutive_failures
+    print("recovery ok: a success clears the strike count")
+
+
+def test_fallback_is_labelled_fallback(client):
+    a = _fresh_agent(client, lambda _u: (_ for _ in ()).throw(agent_mod.LLMError("x")))
+    a.decide(SNAPSHOT)
+    rows = db.connect().execute(
+        "SELECT action_source, reason FROM actions WHERE run_id=?", (state.run_id(),)).fetchall()
+    assert rows, "the fallback wrote nothing to the audit trail"
+    assert {r["action_source"] for r in rows} == {"fallback"}, [dict(r) for r in rows]
+    assert all("safe default" in r["reason"] for r in rows)
+    # And the source is restored, or every later LLM decision would be mislabelled.
+    assert state.action_source() == "llm"
+    print(f"audit ok: {len(rows)} rows tagged fallback, source restored to llm")
+
+
+if __name__ == "__main__":
+    mcp_server.serve(port=PORT)
+    time.sleep(1.5)
+    client = SyncMCPClient(f"http://127.0.0.1:{PORT}/mcp").connect()
+    try:
+        test_schema_sanitizer()
+        test_gemini_tool_shape(client)
+        test_prompt_payload_is_compact(client)
+        test_provider_raises(client)
+        test_provider_hangs(client)
+        test_garbage_response(client)
+        test_blank_reason_is_not_written(client)
+        test_three_strikes_stops_calling_the_model(client)
+        test_recovery_resets_the_counter(client)
+        test_fallback_is_labelled_fallback(client)
+        print("all degradation checks passed")
+    finally:
+        client.close()
+        db.close()
+        shutil.rmtree(_tmp, ignore_errors=True)

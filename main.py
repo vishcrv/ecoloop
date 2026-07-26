@@ -68,14 +68,33 @@ def main():
     from ecoloop import runner
 
     out = args.out or f"runs/{args.mode}_{time.strftime('%Y%m%d_%H%M%S')}"
+
+    decide, agent = None, None
+    if args.mode == "ai":
+        # Server, client and agent all live in this process; the server thread is what the
+        # agent's tool calls come back into. Started before EnergyPlus so a bad key or an
+        # unreachable provider fails now rather than 40 simulated hours in.
+        from ecoloop import mcp_client, mcp_server
+        from ecoloop.agent import Agent
+
+        port = int(os.environ.get("MCP_PORT", 8765))
+        mcp_server.serve(port=port)
+        client = mcp_client.SyncMCPClient(f"http://127.0.0.1:{port}/mcp").connect()
+        agent = Agent(client)
+        decide = agent.decide
+        print(f"[agent] {agent.provider}/{agent.model}, {len(agent.tools)} tools", flush=True)
+
     report = runner.run(
         eplus_path=require("EPLUS_INSTALL_PATH"),
         idf=require("IDF_PATH"),
         epw=require("WEATHER_FILE_PATH"),
         out_dir=out,
         mode=args.mode,
+        decide=decide,
         cadence_minutes=args.cadence or int(os.environ.get("LLM_CADENCE_MINUTES", 60)),
     )
+    if agent is not None:
+        report.update(agent.report())
     print(json.dumps(report, indent=2))
     Path(out, "run_report.json").write_text(json.dumps(report, indent=2))
     if report.get("failed"):
